@@ -225,8 +225,9 @@ func Unauthorized(err error) bool {
 
 // TimedOut reports whether err means the request ran out of time rather than
 // failed: a 504 from the API, or the client giving up waiting for an answer.
-// Either way the server may still finish the request afterwards, so for a POST,
-// which is not retried after either, nothing yet says whether it took effect.
+// Either way the server may still finish the request afterwards, so for a POST
+// the client does not send again (see postRepeatable), nothing yet says whether
+// it took effect.
 func TimedOut(err error) bool {
 	var apiErr *APIError
 	if errors.As(err, &apiErr) {

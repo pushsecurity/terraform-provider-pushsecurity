@@ -53,6 +53,11 @@ func (c *Client) GetEmployee(ctx context.Context, id string) (*Employee, error) 
 //
 // The returned employee is the primary as the last request reported it. It is
 // not evidence that anything was merged: see the note above.
+//
+// For the same reason a request that timed out is sent again: merging a
+// secondary that is already gone answers 200 and does nothing. The caller
+// confirms the outcome by reading the secondaries back, and has to allow for a
+// merge that timed out still finishing.
 func (c *Client) MergeEmployees(ctx context.Context, primaryID string, secondaryIDs []string) (*Employee, error) {
 	if primaryID == "" {
 		return nil, errors.New("primary employee id is required")
@@ -69,7 +74,7 @@ func (c *Client) MergeEmployees(ctx context.Context, primaryID string, secondary
 			SecondaryEmployeeIDs []string `json:"secondaryEmployeeIds"`
 		}{SecondaryEmployeeIDs: secondaryIDs[start:end]}
 
-		if err := c.post(ctx, path, body, &out); err != nil {
+		if err := c.postRepeatable(ctx, path, body, &out); err != nil {
 			return nil, err
 		}
 	}
@@ -90,10 +95,11 @@ type NewEmployee struct {
 // pushsecurity_employee calls it for an address that is not yet in the tenant, and
 // the merge acceptance tests use it for records of their own. The endpoint is
 // an upsert: an address that already exists comes back with its existing
-// identifier rather than an error.
+// identifier rather than an error. That also makes a request that timed out
+// safe to send again.
 func (c *Client) CreateEmployee(ctx context.Context, e NewEmployee) (*Employee, error) {
 	var out Employee
-	if err := c.post(ctx, "/v1/employees", e, &out); err != nil {
+	if err := c.postRepeatable(ctx, "/v1/employees", e, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil

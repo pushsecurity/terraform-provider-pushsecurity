@@ -114,6 +114,14 @@ func (c *Client) BaseURL() string { return c.baseURL.String() }
 // retried only on a response that says the server did not act on it (see
 // APIError.Retryable).
 func (c *Client) do(ctx context.Context, method, path string, body, out any) error {
+	return c.send(ctx, method, path, body, out, method != http.MethodPost)
+}
+
+// send is do, with repeatable saying whether sending the request twice does
+// no more than sending it once. A repeatable request is retried after any
+// retryable failure, including the ones that leave unknown whether the server
+// acted: a 502, 503 or 504, and a transport error.
+func (c *Client) send(ctx context.Context, method, path string, body, out any, repeatable bool) error {
 	var payload []byte
 	if body != nil {
 		var err error
@@ -136,14 +144,16 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any) err
 			// APIError.Retryable applies to an error response: the client
 			// timeout can fire after the server has acted on the request, and
 			// a second POST creating the same custom detection would then be
-			// answered with a conflict. Context cancellation is never worth
-			// retrying either.
-			if ctx.Err() != nil || method == http.MethodPost || attempt >= c.maxRetries {
+			// answered with a conflict. A repeatable one can be, since acting
+			// twice is the same as acting once. Context cancellation is never
+			// worth retrying either.
+			if ctx.Err() != nil || !repeatable || attempt >= c.maxRetries {
 				return err
 			}
 
 		default:
-			if !apiErr.Retryable() || attempt >= c.maxRetries {
+			retryable := apiErr.Retryable() || (repeatable && isRetryableStatus(apiErr.StatusCode))
+			if !retryable || attempt >= c.maxRetries {
 				return apiErr
 			}
 			err = apiErr
@@ -216,6 +226,14 @@ func (c *Client) put(ctx context.Context, path string, body, out any) error {
 
 func (c *Client) post(ctx context.Context, path string, body, out any) error {
 	return c.do(ctx, http.MethodPost, path, body, out)
+}
+
+// postRepeatable is post for an endpoint that does no more when a request
+// arrives twice than when it arrives once, so that a request which timed out,
+// and may or may not have been acted on, can be sent again. Each caller says
+// why its endpoint is repeatable.
+func (c *Client) postRepeatable(ctx context.Context, path string, body, out any) error {
+	return c.send(ctx, http.MethodPost, path, body, out, true)
 }
 
 func (c *Client) patch(ctx context.Context, path string, body, out any) error {

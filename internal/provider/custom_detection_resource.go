@@ -186,15 +186,42 @@ func (r *customDetectionResource) Create(ctx context.Context, req resource.Creat
 	tflog.Debug(ctx, "creating custom detection", map[string]any{"name": name.ValueString()})
 
 	stored, err := r.client.CreateCustomDetection(ctx, name.ValueString(), logic.ValueString(), apiRules(planned))
-	if err != nil {
-		if !pushapi.TimedOut(err) {
+	var timedOut error
+	for attempt := 1; err != nil; attempt++ {
+		// After a create that timed out, a conflict means it landed after all,
+		// once the provider had stopped looking for it, and taken the name.
+		landedLate := timedOut != nil && pushapi.Conflict(err)
+		if !pushapi.TimedOut(err) && !landedLate {
 			r.addAPIError(&resp.Diagnostics, "create", name.ValueString(), err)
 			return
 		}
-		if stored = r.awaitTimedOutCreate(ctx, &resp.Diagnostics, name.ValueString(),
-			logic.ValueString(), planned, err); stored == nil {
+		if !landedLate {
+			timedOut = err
+		}
+
+		var pending bool
+		stored, pending = r.awaitTimedOutCreate(ctx, &resp.Diagnostics, name.ValueString(),
+			logic.ValueString(), planned, timedOut)
+		if stored != nil {
+			break
+		}
+		if !pending {
 			return
 		}
+		if attempt == timedOutCreateAttempts {
+			addCreateUnconfirmed(&resp.Diagnostics, name.ValueString(), derivedEventType(name.ValueString()),
+				timedOut, fmt.Sprintf("It had not appeared %s after each of %d attempts.",
+					timedOutCreateWait, timedOutCreateAttempts))
+			return
+		}
+
+		// Not there after waiting for it, so most likely the create failed
+		// after the response timed out. Sending it again is safe: if the
+		// first one does land, the API refuses this one with a conflict,
+		// which is handled above.
+		tflog.Warn(ctx, "custom detection create timed out and did not appear; creating it again",
+			map[string]any{"name": name.ValueString(), "attempt": attempt + 1})
+		stored, err = r.client.CreateCustomDetection(ctx, name.ValueString(), logic.ValueString(), apiRules(planned))
 	}
 
 	ids := returnedIDs(stored.Rules)
@@ -205,22 +232,28 @@ func (r *customDetectionResource) Create(ctx context.Context, req resource.Creat
 
 // timedOutCreateWait is how long a create that timed out is given to land, and
 // timedOutCreatePoll how often it is looked for meanwhile. Variables so that
-// the tests can shorten them.
+// the tests can shorten them. timedOutCreateAttempts is how many creates are
+// sent before giving up, each after the one before timed out and did not
+// appear.
 var (
 	timedOutCreateWait = 2 * time.Minute
 	timedOutCreatePoll = 5 * time.Second
 )
 
+const timedOutCreateAttempts = 3
+
 // awaitTimedOutCreate resolves a create that ran out of time. The API can
 // answer 504, or the client can give up waiting, while the server is still
-// working on the create, and the POST is never resent because a resend of one
-// that did land is refused as a conflict. So the detection is looked for by
-// the identifier the API derives from its name until it appears or
-// timedOutCreateWait passes.
+// working on the create, and the client does not resend the POST because a
+// resend of one that did land is refused as a conflict. So the detection is
+// looked for by the identifier the API derives from its name until it appears
+// or timedOutCreateWait passes.
 //
 // It returns the detection to adopt when one appears holding what was planned,
-// with a warning saying so. Otherwise it adds an error and returns nil.
-func (r *customDetectionResource) awaitTimedOutCreate(ctx context.Context, diags *diag.Diagnostics, name, logic string, planned []planRule, createErr error) *pushapi.CustomDetection {
+// with a warning saying so. It returns pending true, and adds nothing, when no
+// detection appeared in time, leaving Create to send the create again.
+// Otherwise it adds an error and returns nil.
+func (r *customDetectionResource) awaitTimedOutCreate(ctx context.Context, diags *diag.Diagnostics, name, logic string, planned []planRule, createErr error) (*pushapi.CustomDetection, bool) {
 	eventType := derivedEventType(name)
 	tflog.Warn(ctx, "custom detection create timed out; waiting for it to land", map[string]any{
 		"detection_event_type": eventType, "error": createErr.Error(),
@@ -234,7 +267,7 @@ func (r *customDetectionResource) awaitTimedOutCreate(ctx context.Context, diags
 			diags.AddWarning("Custom detection created after the request timed out",
 				fmt.Sprintf("The create of %q timed out (%v), but the detection then appeared "+
 					"holding the planned logic and rules, so it has been adopted.", name, createErr))
-			return stored
+			return stored, false
 
 		case err == nil:
 			diags.AddAttributeError(path.Root("name"),
@@ -243,18 +276,21 @@ func (r *customDetectionResource) awaitTimedOutCreate(ctx context.Context, diags
 					"appeared as %s does not hold the planned logic and rules, so it is not "+
 					"this apply's to adopt. If it should be managed here, import it:\n\n%s",
 					name, createErr, eventType, importBlock(eventType)))
-			return nil
+			return nil, false
 
 		case !pushapi.NotFound(err):
 			addCreateUnconfirmed(diags, name, eventType, createErr,
 				fmt.Sprintf("Reading it back failed too: %v", err))
-			return nil
+			return nil, false
 		}
 
-		if !time.Now().Before(deadline) || wait(ctx, timedOutCreatePoll) != nil {
+		if !time.Now().Before(deadline) {
+			return nil, true
+		}
+		if wait(ctx, timedOutCreatePoll) != nil {
 			addCreateUnconfirmed(diags, name, eventType, createErr,
-				fmt.Sprintf("It had not appeared %s later.", timedOutCreateWait))
-			return nil
+				"The apply was cancelled while waiting for it to appear.")
+			return nil, false
 		}
 	}
 }

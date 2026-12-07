@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -931,6 +932,7 @@ func TestEmployeeMerge_unperformedMergeIsAnError(t *testing.T) {
 	stub.addEmployee("ada@example.org", "Ada", "Lovelace", true)
 	adminID := stub.addEmployee("ada.admin@example.org", "Ada", "Lovelace", true)
 	stub.survivesMerge(adminID)
+	shortenMergeSettleWait(t, 50*time.Millisecond)
 
 	const config = `
 resource "pushsecurity_employee_merge" "test" {

@@ -110,6 +110,7 @@ type tenantStub struct {
 	seats      int             // licences the tenant holds; 0 means as many as it needs
 	mergeCalls int             // merge requests received, refused or not
 	refuseAt   int             // the merge request, counted as mergeCalls counts, to refuse
+	lateMerges map[string]int  // employees a merge removes only after this many more reads
 
 	settings        map[string]any   // GET /v1/settings, as the API serves it
 	settingsPatches []map[string]any // PATCH /v1/settings bodies, in order
@@ -120,6 +121,8 @@ type tenantStub struct {
 	blockedURLs []string         // canonical patterns, in the order added
 	refusedURLs map[string]bool  // canonical patterns POST refuses although valid
 	apps        []map[string]any // the app inventory, as GET /v1/apps serves it
+
+	timeouts []*injectedTimeout // requests answered 504, whatever the endpoint
 }
 
 // controlDoc is the wire shape of a control configuration, kept as raw JSON
@@ -132,11 +135,12 @@ type controlDoc struct {
 
 func newTenantStub() *tenantStub {
 	s := &tenantStub{
-		specs:    map[string]controlspec.Spec{},
-		controls: map[string]*controlDoc{},
-		puts:     map[string]int{},
-		linger:   map[string]bool{},
-		settings: newTenantSettings(),
+		specs:      map[string]controlspec.Spec{},
+		controls:   map[string]*controlDoc{},
+		puts:       map[string]int{},
+		linger:     map[string]bool{},
+		lateMerges: map[string]int{},
+		settings:   newTenantSettings(),
 	}
 	for _, spec := range controlspec.All {
 		s.specs[spec.Path()] = spec
@@ -183,8 +187,47 @@ func (s *tenantStub) handler() http.Handler {
 				map[string]string{"message": "Unauthorized"})
 			return
 		}
+		if t := s.takeTimeout(r); t != nil {
+			if t.acts {
+				serve(httptest.NewRecorder(), r)
+			}
+			writeJSON(w, http.StatusGatewayTimeout, map[string]string{"message": "Endpoint request timed out"})
+			return
+		}
 		serve(w, r)
 	})
+}
+
+// injectedTimeout makes the next n requests that match answer 504, as the
+// API's gateway does when an endpoint takes too long. With acts true each is
+// carried out first and only its answer is lost; with acts false it is never
+// carried out.
+type injectedTimeout struct {
+	method, path string // path matches exactly, or as a prefix when it ends in /
+	n            int
+	acts         bool
+}
+
+// timeOutNext makes the next n requests for method and path time out. A path
+// ending in / matches every path below it.
+func (s *tenantStub) timeOutNext(method, path string, n int, acts bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.timeouts = append(s.timeouts, &injectedTimeout{method: method, path: path, n: n, acts: acts})
+}
+
+// takeTimeout returns the injected timeout r falls under, counting r against
+// it, or nil. Called with the lock held.
+func (s *tenantStub) takeTimeout(r *http.Request) *injectedTimeout {
+	for _, t := range s.timeouts {
+		matches := r.URL.Path == t.path ||
+			(strings.HasSuffix(t.path, "/") && strings.HasPrefix(r.URL.Path, t.path))
+		if t.n > 0 && r.Method == t.method && matches {
+			t.n--
+			return t
+		}
+	}
+	return nil
 }
 
 // wellFormedKey is the shape of a Push API key. The API rejects a key of any
@@ -210,7 +253,8 @@ func (s *tenantStub) route(r *http.Request) http.HandlerFunc {
 		return s.serveEmployees
 	case r.URL.Path == "/v1/settings":
 		return s.serveSettings
-	case r.URL.Path == customDetectionsPath && r.Method == http.MethodPost && s.slowCreates != nil:
+	case r.URL.Path == customDetectionsPath && r.Method == http.MethodPost &&
+		s.slowCreates != nil && s.slowCreates.left != 0:
 		return s.serveSlowCreate
 	case r.URL.Path == customDetectionsPath || strings.HasPrefix(r.URL.Path, customDetectionsPath+"/"):
 		return s.serveCustomDetections
@@ -472,6 +516,14 @@ func (s *tenantStub) serveCustomDetections(w http.ResponseWriter, r *http.Reques
 			invalidInput(w, errs)
 			return
 		}
+		// A create still pending from one that timed out has landed by the
+		// time another create for the same name arrives.
+		if s.slowCreates != nil {
+			if p, ok := s.slowCreates.pending[eventType]; ok {
+				delete(s.slowCreates.pending, eventType)
+				s.detections = append(s.detections, p.detection)
+			}
+		}
 		if s.detectionIndex(eventType) >= 0 {
 			writeJSON(w, http.StatusConflict, map[string]string{
 				"status": "CUSTOM_DETECTION_ALREADY_EXISTS",
@@ -645,6 +697,7 @@ func (s *tenantStub) storeDetectionRules(rules []map[string]any) []any {
 type slowCreates struct {
 	lands   bool
 	misses  int
+	left    int // creates still to time out; negative for every one
 	pending map[string]*pendingDetection
 }
 
@@ -658,7 +711,16 @@ type pendingDetection struct {
 func (s *tenantStub) timeOutCreates(lands bool, misses int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.slowCreates = &slowCreates{lands: lands, misses: misses, pending: map[string]*pendingDetection{}}
+	s.slowCreates = &slowCreates{lands: lands, misses: misses, left: -1, pending: map[string]*pendingDetection{}}
+}
+
+// timeOutNextCreates is timeOutCreates for the next n creates only, after which
+// creates are answered in time again. A create still pending lands, if it
+// lands, as it would with timeOutCreates.
+func (s *tenantStub) timeOutNextCreates(n int, lands bool, misses int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.slowCreates = &slowCreates{lands: lands, misses: misses, left: n, pending: map[string]*pendingDetection{}}
 }
 
 // answerCreatesInTime undoes timeOutCreates. A create still pending never
@@ -673,6 +735,9 @@ func (s *tenantStub) answerCreatesInTime() {
 // client gets a 504 instead, and a detection the create stored is held back
 // until enough reads have missed it. Called with the lock held.
 func (s *tenantStub) serveSlowCreate(w http.ResponseWriter, r *http.Request) {
+	if s.slowCreates.left > 0 {
+		s.slowCreates.left--
+	}
 	rec := httptest.NewRecorder()
 	s.serveCustomDetections(rec, r)
 	if rec.Code == http.StatusOK {
@@ -1008,13 +1073,21 @@ func (s *tenantStub) serveEmployees(w http.ResponseWriter, r *http.Request) {
 		}
 		s.merges = append(s.merges, body.SecondaryEmployeeIDs)
 		for _, id := range body.SecondaryEmployeeIDs {
-			if !s.linger[id] {
+			if _, late := s.lateMerges[id]; !s.linger[id] && !late {
 				s.remove(id)
 			}
 		}
 		writeJSON(w, http.StatusOK, p)
 
 	case r.Method == http.MethodGet:
+		if n, late := s.lateMerges[rest]; late && s.merged(rest) {
+			if n == 0 {
+				delete(s.lateMerges, rest)
+				s.remove(rest)
+			} else {
+				s.lateMerges[rest] = n - 1
+			}
+		}
 		e, ok := s.byID(rest)
 		if !ok {
 			recordNotFound(w)
@@ -1086,6 +1159,26 @@ func (s *tenantStub) survivesMerge(id string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.linger[id] = true
+}
+
+// mergeLandsLate makes a merge of this employee finish only after reads more
+// reads of it: the stand-in for a merge request that timed out while the API
+// carried on moving the secondary's accounts.
+func (s *tenantStub) mergeLandsLate(id string, reads int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lateMerges[id] = reads
+}
+
+// merged reports whether a merge request has named this employee as a
+// secondary. Called with the lock held.
+func (s *tenantStub) merged(id string) bool {
+	for _, ids := range s.merges {
+		if slices.Contains(ids, id) {
+			return true
+		}
+	}
+	return false
 }
 
 // limitSeats gives the tenant this many licences, so that licensing an

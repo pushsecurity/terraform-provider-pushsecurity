@@ -3,6 +3,7 @@ package pushapi
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -262,6 +263,58 @@ func TestDoesNotRetryPOST(t *testing.T) {
 			t.Errorf("calls = %d, want 1: a POST that timed out must not be resent", calls)
 		}
 	})
+}
+
+// TestRetriesRepeatablePOST: the POSTs whose endpoints do no more for a second
+// request than for one — adding a blocked URL, creating an employee, merging
+// employees — are resent after a failure that leaves unknown whether the
+// server acted, as a GET would be.
+func TestRetriesRepeatablePOST(t *testing.T) {
+	calls := map[string]func(*Client) error{
+		"add blocked URL": func(c *Client) error {
+			_, err := c.AddBlockedURL(context.Background(), "example.com")
+			return err
+		},
+		"create employee": func(c *Client) error {
+			_, err := c.CreateEmployee(context.Background(), NewEmployee{Email: "a@example.com"})
+			return err
+		},
+		"merge employees": func(c *Client) error {
+			_, err := c.MergeEmployees(context.Background(), "p", []string{"s"})
+			return err
+		},
+	}
+	for name, call := range calls {
+		for _, code := range []int{http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout} {
+			t.Run(fmt.Sprintf("%s after %d", name, code), func(t *testing.T) {
+				var n int32
+				c := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if atomic.AddInt32(&n, 1) == 1 {
+						w.WriteHeader(code)
+						return
+					}
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"result":"*://example.com/*","id":"p"}`))
+				}))
+				if err := call(c); err != nil {
+					t.Fatalf("expected the resend to succeed: %v", err)
+				}
+				if n != 2 {
+					t.Errorf("calls = %d, want 2", n)
+				}
+			})
+		}
+		t.Run(name+" after a client timeout", func(t *testing.T) {
+			c, seen := timeoutClient(t)
+			if err := call(c); err == nil {
+				t.Fatal("expected an error")
+			}
+			// maxRetries is 2 here: the first attempt plus two retries.
+			if calls := seen(); calls != 3 {
+				t.Errorf("calls = %d, want 3", calls)
+			}
+		})
+	}
 }
 
 func TestRetriesTransportErrorsForIdempotentRequests(t *testing.T) {

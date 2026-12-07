@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
@@ -73,7 +74,7 @@ func performMerges(
 			// The merge has happened only if the secondary has stopped
 			// existing. Otherwise the request was accepted but not acted on,
 			// and reporting success would record a merge that did not happen.
-			if _, err := client.GetEmployee(ctx, m.SecondaryID); err == nil {
+			if err := awaitMerged(ctx, client, m.SecondaryID); err == nil {
 				diags.AddError(
 					"Merge did not take effect",
 					fmt.Sprintf("%s still exists as a separate employee after being merged into %s.\n\n"+
@@ -94,6 +95,32 @@ func performMerges(
 		}
 	}
 	return done
+}
+
+// mergeSettleWait is how long a secondary still there after its merge is given
+// to go, and mergeSettlePoll how often it is read meanwhile. Variables so that
+// the tests can shorten them.
+var (
+	mergeSettleWait = 30 * time.Second
+	mergeSettlePoll = 2 * time.Second
+)
+
+// awaitMerged reads a merged secondary back until it is gone. It returns nil
+// while the secondary still exists after mergeSettleWait, a not-found error
+// once it is gone, and any other read failure as it comes.
+//
+// A merge answered in time has finished, and the first read finds the
+// secondary gone. The wait is for a merge request that timed out and was sent
+// again: the retry can be answered while the first request is still moving
+// the secondary's accounts, before the secondary is deleted.
+func awaitMerged(ctx context.Context, client *pushapi.Client, secondaryID string) error {
+	deadline := time.Now().Add(mergeSettleWait)
+	for {
+		_, err := client.GetEmployee(ctx, secondaryID)
+		if err != nil || !time.Now().Before(deadline) || wait(ctx, mergeSettlePoll) != nil {
+			return err
+		}
+	}
 }
 
 func addMergeAPIError(diags *diag.Diagnostics, subject string, err error) {

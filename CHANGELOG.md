@@ -4,6 +4,18 @@ Every release is a beta until the provider is generally available, and a beta
 may change resources, attributes and behaviour without a deprecation period.
 Each entry says what such a change means for an existing configuration.
 
+## 0.1.0-beta.3 (Unreleased)
+
+### Fixes
+
+- A write the API times out on (HTTP 504, or a dropped connection) no longer
+  fails the apply when it can be safely retried. Adding a blocked URL, creating
+  an employee and merging employees are retried, since repeating them does no
+  more than doing them once. A custom detection create that times out and does
+  not appear is sent again, up to three times, and adopted if an earlier
+  attempt turns out to have landed. Nothing changes for existing
+  configurations.
+
 ## 0.1.0-beta.2 (2026-11-02)
 
 ### Resources

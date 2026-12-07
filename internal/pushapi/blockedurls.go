@@ -37,12 +37,15 @@ func (c *Client) ListBlockedURLs(ctx context.Context) ([]string, error) {
 
 // AddBlockedURL adds one blocked URL pattern and returns the normalised form
 // the server stored, which may differ from what was sent.
+//
+// Adding a pattern the list already holds answers 200 and stores it once, so a
+// request that timed out is sent again.
 func (c *Client) AddBlockedURL(ctx context.Context, pattern string) (string, error) {
 	var out blockedURLPostResponse
 	body := struct {
 		URL string `json:"url"`
 	}{pattern}
-	if err := c.post(ctx, "/v1/controls/blockedUrls", body, &out); err != nil {
+	if err := c.postRepeatable(ctx, "/v1/controls/blockedUrls", body, &out); err != nil {
 		return "", err
 	}
 	return out.Result, nil
