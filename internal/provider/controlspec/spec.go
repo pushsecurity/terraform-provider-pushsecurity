@@ -1,10 +1,12 @@
 // Package controlspec describes the rule-based control endpoints declaratively.
 //
-// Sixteen endpoints — fourteen controls and two telemetry configurations —
+// Seventeen endpoints — fifteen controls and two telemetry configurations —
 // share one wire shape and differ only in which modes, rule fields and criteria
 // keys they accept. A Spec captures those differences so that one resource
 // implementation covers all of them and adding a control is a data change.
 package controlspec
+
+import "slices"
 
 // The API's size limits. Each is a 400 at apply when exceeded, so the schema
 // checks them during plan, and CheckStored reports a tenant that is already
@@ -44,6 +46,12 @@ type Spec struct {
 	Endpoint    Endpoint
 	Description string
 
+	// AddOn, when non-empty, names the paid add-on a tenant needs before it
+	// can use this control. The API hides the endpoint from a tenant without
+	// it, answering as it does for a path it does not serve, so the provider
+	// names the add-on when that happens rather than pointing at the base URL.
+	AddOn string
+
 	// Modes are the permitted values of a rule's mode, in the order the API
 	// documents them.
 	Modes []string
@@ -81,6 +89,9 @@ const (
 	// TypeEnumSet is a set rather than a list because the API does not promise
 	// to preserve order.
 	TypeEnumSet
+	// TypeStringSet is a set of free-form strings, each checked by the
+	// field's Values. As with TypeEnumSet, nothing depends on the order.
+	TypeStringSet
 )
 
 // Field is one rule attribute beyond the universal ones.
@@ -107,6 +118,14 @@ type Field struct {
 	// whitespace at all.
 	NoWhitespace bool
 
+	// MaxItems, when non-zero, is the API's limit on the number of values in
+	// a TypeStringSet field.
+	MaxItems int
+
+	// Values says how the API treats each value of a TypeStringSet field, as
+	// it does for a criterion's matches. See ValueKind.
+	Values ValueKind
+
 	// Required marks a field the API demands on every rule regardless of mode.
 	// Mode-dependent requirements belong in Constraints instead.
 	Required bool
@@ -126,6 +145,13 @@ type Field struct {
 	// every control with any such field it leaves out planned to its default,
 	// and checks both the plan that follows and what the API then holds.
 	ServerDefault any
+
+	// ServerDefaultModes, when non-empty, limits ServerDefault to rules in
+	// these modes. In any other mode the API rejects the field outright, so it
+	// plans to null there instead: domain category blocking's
+	// createDetections defaults to false outside OFF and is refused for OFF.
+	// The modes it is refused for need a ForbiddenForModes constraint too.
+	ServerDefaultModes []string
 
 	Description string
 }
@@ -154,6 +180,14 @@ type Global struct {
 
 	// MaxItems, when non-zero, is the API's limit on the list length.
 	MaxItems int
+
+	// Values says how the API treats each entry of a GlobalStringList. See
+	// ValueKind.
+	Values ValueKind
+
+	// UniqueIgnoringCase marks a GlobalStringList the API rejects if two
+	// entries differ only in case. The schema's set cannot catch that.
+	UniqueIgnoringCase bool
 
 	// Attributes describes the object for GlobalObjectList.
 	Attributes []Field
@@ -252,12 +286,19 @@ const (
 	// true would come back changed.
 	ForbiddenTrueForModes
 	// RequiredWhenFieldTrue means the field must be set when the boolean field
-	// named Other is true.
+	// named Other is true. When Modes is non-empty, it applies only in those
+	// modes.
 	RequiredWhenFieldTrue
 	// ForbiddenWhenFieldFalse means the field must be absent when the boolean
 	// field named Other is false. When Modes is non-empty, it applies only in
 	// those modes.
 	ForbiddenWhenFieldFalse
+	// ForbiddenUnlessFieldTrue means the field must be absent unless the
+	// boolean field named Other is true. It differs from
+	// ForbiddenWhenFieldFalse in what an unset Other means: false here, where
+	// that constraint does not apply at all. When Modes is non-empty, it
+	// applies only in those modes.
+	ForbiddenUnlessFieldTrue
 	// DiscardedWhenFieldFalse also means the field must be absent when the
 	// boolean field named Other is false, but because the API accepts the
 	// field and then drops it, as with DiscardedForModes.
@@ -311,6 +352,15 @@ func (s Spec) Path() string {
 
 // ResourceName is the Terraform resource type, provider prefix included.
 func (s Spec) ResourceName() string { return "pushsecurity_" + s.TypeName }
+
+// DefaultFor returns the value the server substitutes for this field, when it
+// is absent from a rule in mode, or nil when it substitutes none.
+func (f Field) DefaultFor(mode string) any {
+	if len(f.ServerDefaultModes) > 0 && !slices.Contains(f.ServerDefaultModes, mode) {
+		return nil
+	}
+	return f.ServerDefault
+}
 
 // Field returns the rule field with this Terraform attribute name.
 func (s Spec) Field(name string) (Field, bool) {

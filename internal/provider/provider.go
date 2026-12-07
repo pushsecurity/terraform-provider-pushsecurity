@@ -77,8 +77,9 @@ func (p *pushProvider) Schema(_ context.Context, _ provider.SchemaRequest, resp 
 			"base_url": schema.StringAttribute{
 				Optional: true,
 				MarkdownDescription: "Base URL of the Push Security API. Defaults to `" +
-					pushapi.DefaultBaseURL + "`. May also be set with the `" + envBaseURL +
-					"` environment variable. Only set this to target a non-production environment.",
+					pushapi.DefaultBaseURL + "`, which serves tenants in the EU region. For a " +
+					"tenant in the US region, set it to `https://us1.api.pushsecurity.com`. May " +
+					"also be set with the `" + envBaseURL + "` environment variable.",
 			},
 		},
 	}

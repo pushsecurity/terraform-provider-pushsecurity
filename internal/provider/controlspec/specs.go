@@ -1,11 +1,11 @@
 package controlspec
 
-// The sixteen rule-based configuration endpoints. Each is data; the resource
+// The seventeen rule-based configuration endpoints. Each is data; the resource
 // implementation is shared.
 //
 // Descriptions and constraints are taken from the API's own field
 // descriptions, which state the mode-dependent requirements. They differ per
-// control — fourteen controls have fourteen different tables — which is why
+// control — fifteen controls have fifteen different tables — which is why
 // they live here rather than in shared code.
 
 // FileDownloadBlocking monitors, warns on or blocks file downloads.
@@ -790,8 +790,8 @@ var AccountConditionEnforcement = Spec{
 // apps; add each new value here.
 var accountConditionAppTypes = []string{
 	"ANTHROPIC", "ANTHROPIC_CLAUDE", "AWS", "BOX", "COPILOT", "DEEPSEEK", "DROPBOX", "FIGMA",
-	"GITHUB", "GOOGLE_GEMINI", "GROK", "MICROSOFT_COPILOT", "NOTION", "OPENAI",
-	"OPENAI_CHATGPT", "PERPLEXITY",
+	"GITHUB", "GOOGLE_GEMINI", "GOOGLE_WORKSPACE", "GROK", "MICROSOFT_COPILOT", "NOTION",
+	"OPENAI", "OPENAI_CHATGPT", "PERPLEXITY",
 }
 
 // FileDownloadTelemetry and FileUploadTelemetry are the two telemetry
@@ -818,6 +818,105 @@ var FileUploadTelemetry = Spec{
 	Criteria: []Criterion{employeeIDs, employeeGroups, profileScope},
 }
 
+// DomainCategoryBlocking monitors, warns on or blocks browsing by the category
+// of the domain visited, as AlphaMountain categorises it.
+//
+// It is the one control behind a paid add-on, and the API hides it from a
+// tenant without one. It also has the one field whose server default depends
+// on the mode: createDetections is false when left out of a MONITOR, WARN or
+// BLOCK rule, and refused on an OFF rule.
+var DomainCategoryBlocking = Spec{
+	TypeName: "domain_category_blocking",
+	APIName:  "domainCategoryBlocking",
+	Endpoint: Control,
+	AddOn:    "domain categorization",
+	Description: "Manages the domain category blocking control: whether browsing to domains " +
+		"in chosen categories, such as gambling or newly registered domains, is monitored, " +
+		"warned on or blocked. Requires the domain categorization add-on.",
+	Modes: []string{"OFF", "MONITOR", "WARN", "BLOCK"},
+	Fields: []Field{
+		titleField,
+		subtextField,
+		{
+			Name: "button_text", APIName: "buttonText", Type: TypeString, MaxLength: 75,
+			Description: "Label for the button that lets the user continue past a warning.",
+		},
+		{
+			Name: "display_frequency", APIName: "displayFrequency", Type: TypeEnum,
+			Enum: []string{"ONCE_PER_BROWSER", "ONCE_PER_TAB"},
+			Description: "How often the warning is shown for the same domain: once per browser " +
+				"session, or once in each tab.",
+		},
+		{
+			Name: "ignored_domains", APIName: "ignoredDomains", Type: TypeStringSet,
+			MaxItems: 100, Values: DomainPatterns,
+			Description: "Domains this rule never applies to, whatever their category. Each is " +
+				"an exact domain such as `example.com`, or a wildcard such as `*.example.com` " +
+				"that covers its subdomains, in at most 75 characters.",
+		},
+		{
+			// Left out, the server stores nothing, and the events record the
+			// full URL.
+			Name: "url_granularity", APIName: "urlGranularity", Type: TypeEnum,
+			Enum: []string{"FULL_URL", "PATH", "DOMAIN"},
+			Description: "How much of the visited URL the rule's events record: the full URL, " +
+				"the URL up to the end of its path, or the domain alone. When unset, the full " +
+				"URL.",
+		},
+		{
+			Name: "create_detections", APIName: "createDetections", Type: TypeBool,
+			ServerDefault: false, ServerDefaultModes: []string{"MONITOR", "WARN", "BLOCK"},
+			Description: "Whether browsing that matches the rule raises a detection.",
+		},
+		{
+			Name: "severity", APIName: "severity", Type: TypeEnum,
+			Enum:        []string{"LOW", "MEDIUM", "HIGH", "CRITICAL"},
+			Description: "The severity of the detections the rule raises.",
+		},
+	},
+	Criteria: []Criterion{
+		{
+			Name: "domain_categories", APIName: "domainCategories",
+			Required: true, MaxMatches: 100, Values: DomainCategoryIDs,
+			Description: "Match browsing to domains in any of these categories. Each is an " +
+				"AlphaMountain category identifier, such as `24` for gambling or `87` for " +
+				"newly registered domains; the Push API reference lists every category with " +
+				"its identifier.",
+		},
+		employeeIDs,
+		employeeGroups,
+		profileScope,
+	},
+	CriteriaRequired: true,
+	Globals: []Global{{
+		Name: "ignored_domains", APIName: "ignoredDomains", Type: GlobalStringList,
+		MaxItems: 3000, Values: DomainPatterns, UniqueIgnoringCase: true,
+		Description: "Domains the control never applies to, whatever their category. Each is " +
+			"an exact domain such as `example.com`, or a wildcard such as `*.example.com` that " +
+			"covers its subdomains, in at most 75 characters.",
+	}},
+	Constraints: []Constraint{
+		{Kind: RequiredForModes, Field: "title", Modes: []string{"WARN", "BLOCK"}},
+		{Kind: RequiredForModes, Field: "subtext", Modes: []string{"WARN", "BLOCK"}},
+		{Kind: RequiredForModes, Field: "button_text", Modes: []string{"WARN"}},
+		{Kind: RequiredForModes, Field: "display_frequency", Modes: []string{"WARN"}},
+		{Kind: ForbiddenForModes, Field: "title", Modes: []string{"OFF", "MONITOR"}},
+		{Kind: ForbiddenForModes, Field: "subtext", Modes: []string{"OFF", "MONITOR"}},
+		{Kind: ForbiddenForModes, Field: "button_text", Modes: []string{"OFF", "MONITOR", "BLOCK"}},
+		{Kind: ForbiddenForModes, Field: "display_frequency",
+			Modes: []string{"OFF", "MONITOR", "BLOCK"}},
+		{Kind: ForbiddenForModes, Field: "ignored_domains", Modes: []string{"OFF"}},
+		{Kind: ForbiddenForModes, Field: "create_detections", Modes: []string{"OFF"}},
+		{Kind: ForbiddenForModes, Field: "severity", Modes: []string{"OFF"}},
+		// "Required when createDetections is true, and must be omitted
+		// otherwise." Left out, createDetections is false.
+		{Kind: RequiredWhenFieldTrue, Field: "severity", Other: "create_detections",
+			Modes: []string{"MONITOR", "WARN", "BLOCK"}},
+		{Kind: ForbiddenUnlessFieldTrue, Field: "severity", Other: "create_detections",
+			Modes: []string{"MONITOR", "WARN", "BLOCK"}},
+	},
+}
+
 // All is every control resource the provider registers.
 var All = []Spec{
 	// App-scoped controls.
@@ -839,4 +938,6 @@ var All = []Spec{
 	ClonedLoginPageDetection,
 	PhishingToolDetection,
 	MaliciousCopyPasteDetection,
+	// Behind the domain categorization add-on.
+	DomainCategoryBlocking,
 }

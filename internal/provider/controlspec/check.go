@@ -166,7 +166,8 @@ func checkOne(s Spec, c Constraint, mode string, v RuleValues) *Violation {
 		}
 
 	case RequiredWhenFieldTrue:
-		if !v.IsTrue(c.Other) || v.IsSet(c.Field) {
+		inMode := len(c.Modes) == 0 || slices.Contains(c.Modes, mode)
+		if !inMode || !v.IsTrue(c.Other) || v.IsSet(c.Field) {
 			return nil
 		}
 		return &Violation{
@@ -185,6 +186,19 @@ func checkOne(s Spec, c Constraint, mode string, v RuleValues) *Violation {
 			Summary: fmt.Sprintf("`%s` must not be set when `%s` is false", c.Field, c.Other),
 			Detail: fmt.Sprintf("The Push API rejects `%s` on a %s rule whose `%s` is false. "+
 				"Remove it, or set `%s` to true.", c.Field, mode, c.Other, c.Other),
+		}
+
+	case ForbiddenUnlessFieldTrue:
+		inMode := len(c.Modes) == 0 || slices.Contains(c.Modes, mode)
+		if !inMode || v.IsTrue(c.Other) || !v.IsSet(c.Field) {
+			return nil
+		}
+		return &Violation{
+			Field:   c.Field,
+			Summary: fmt.Sprintf("`%s` must not be set unless `%s` is true", c.Field, c.Other),
+			Detail: fmt.Sprintf("The Push API accepts `%s` only on a rule whose `%s` is true, "+
+				"and an unset `%s` counts as false. Remove `%s`, or set `%s` to true.",
+				c.Field, c.Other, c.Other, c.Field, c.Other),
 		}
 
 	case DiscardedWhenFieldFalse:

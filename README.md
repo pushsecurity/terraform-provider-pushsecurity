@@ -23,11 +23,11 @@ history and rollback come from git.
 
 | | |
 | --- | --- |
-| 14 control configurations | app banner (both kinds), MFA enforcement, password logging prevention, strong password enforcement, account condition enforcement, file download/upload blocking, clipboard blocking, browser extension blocking, malicious extension detection, cloned login page detection, phishing tool detection, malicious copy/paste detection |
+| 15 control configurations | app banner (both kinds), MFA enforcement, password logging prevention, strong password enforcement, account condition enforcement, file download/upload blocking, clipboard blocking, browser extension blocking, malicious extension detection, cloned login page detection, phishing tool detection, malicious copy/paste detection, domain category blocking (with the domain categorization add-on) |
 | 2 telemetry configurations | file download, file upload |
 | Custom detections | detection logic as YAML files, plus the rules that act on them |
 | Blocked URLs | the tenant's blocked URL list, as a whole or one pattern at a time beside patterns other tools add |
-| Settings | the domains Push monitors as your organisation's, and whether it monitors every domain |
+| Settings | the domains Push monitors as your organisation's, whether it monitors every domain, and the branding of Push banners and block pages |
 | Employees | an employee's record and licence, and merging their other addresses into it, by name or by rule |
 | Data sources | employees, apps, app categories, custom detections |
 
@@ -61,7 +61,7 @@ The provider reads its configuration from the environment:
 | Variable | |
 | --- | --- |
 | `PUSH_API_KEY` | An API key, created under Settings in the Push admin console. A read-only key is enough for `plan` and for `terraform query`; `apply` needs full access. |
-| `PUSH_BASE_URL` | Optional. The API's base URL, `https://api.pushsecurity.com` unless you have been given another. |
+| `PUSH_BASE_URL` | Optional. The API's base URL: `https://api.pushsecurity.com`, the default, for a tenant in the EU region, or `https://us1.api.pushsecurity.com` for one in the US region. |
 
 Both can also be set as `api_key` and `base_url` in the provider block, but
 keep the key out of configuration: a key there ends up in plan files and,

@@ -116,7 +116,7 @@ Optional:
 
 Required:
 
-- `matches` (Set of String) Between 1 and 50 values to match. Any of `ANTHROPIC`, `ANTHROPIC_CLAUDE`, `AWS`, `BOX`, `COPILOT`, `DEEPSEEK`, `DROPBOX`, `FIGMA`, `GITHUB`, `GOOGLE_GEMINI`, `GROK`, `MICROSOFT_COPILOT`, `NOTION`, `OPENAI`, `OPENAI_CHATGPT` or `PERPLEXITY`.
+- `matches` (Set of String) Between 1 and 50 values to match. Any of `ANTHROPIC`, `ANTHROPIC_CLAUDE`, `AWS`, `BOX`, `COPILOT`, `DEEPSEEK`, `DROPBOX`, `FIGMA`, `GITHUB`, `GOOGLE_GEMINI`, `GOOGLE_WORKSPACE`, `GROK`, `MICROSOFT_COPILOT`, `NOTION`, `OPENAI`, `OPENAI_CHATGPT` or `PERPLEXITY`.
 
 
 <a id="nestedatt--rules--criteria--browser_types"></a>

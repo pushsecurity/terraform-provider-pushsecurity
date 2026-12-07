@@ -116,7 +116,7 @@ pipeline directly:
 - `api_key` (String, Sensitive) API key for the Push Security API. May also be set with the `PUSH_API_KEY` environment variable, which is the recommended way to supply it: a key in configuration ends up in plan files and in version control.
 
 A read-only key is enough for `terraform plan` and refresh; `terraform apply` needs a full-access key. That split is what makes a plan-on-pull-request, apply-on-merge pipeline safe.
-- `base_url` (String) Base URL of the Push Security API. Defaults to `https://api.pushsecurity.com`. May also be set with the `PUSH_BASE_URL` environment variable. Only set this to target a non-production environment.
+- `base_url` (String) Base URL of the Push Security API. Defaults to `https://api.pushsecurity.com`, which serves tenants in the EU region. For a tenant in the US region, set it to `https://us1.api.pushsecurity.com`. May also be set with the `PUSH_BASE_URL` environment variable.
 
 ## Importing existing configuration
 

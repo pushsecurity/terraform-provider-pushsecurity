@@ -96,7 +96,7 @@ func fieldToAPI(ctx context.Context, f controlspec.Field, v attr.Value) (any, di
 		}
 		return b.ValueBool(), diags
 
-	case controlspec.TypeEnumSet:
+	case controlspec.TypeEnumSet, controlspec.TypeStringSet:
 		set, ok := v.(types.Set)
 		if !ok {
 			return nil, diags
@@ -402,9 +402,13 @@ func fieldFromAPI(f controlspec.Field, raw any) (attr.Value, diag.Diagnostics) {
 		}
 		return types.BoolValue(b), diags
 
-	case controlspec.TypeEnumSet:
+	case controlspec.TypeEnumSet, controlspec.TypeStringSet:
 		items, ok := raw.([]any)
-		if !ok {
+		// An empty list of free-form values means what an absent one does: a
+		// rule that ignores no domains, say. Reading both as null keeps
+		// configuration that leaves the attribute out from planning a change.
+		emptyMeansNone := f.Type == controlspec.TypeStringSet && len(items) == 0
+		if !ok || emptyMeansNone {
 			return types.SetNull(types.StringType), diags
 		}
 		vals := make([]attr.Value, 0, len(items))

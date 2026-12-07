@@ -24,7 +24,7 @@ func TestCriterionValueValidatorSeverity(t *testing.T) {
 	if !ok {
 		t.Fatal("file_download_blocking has no url_patterns")
 	}
-	v := criterionValueValidator{urls}
+	v := valueValidator{urls}
 
 	for _, tc := range []struct {
 		in       string

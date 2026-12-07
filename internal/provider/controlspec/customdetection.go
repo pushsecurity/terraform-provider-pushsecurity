@@ -5,7 +5,7 @@ package controlspec
 // Custom detections are not configuration-shaped endpoints — they are real
 // CRUD with their own identity — so this Spec is not part of All and its
 // Endpoint, APIName and Path are unused. It exists so that the rule schema,
-// conversion and identity machinery shared by the sixteen control resources
+// conversion and identity machinery shared by the seventeen control resources
 // covers custom detection rules too, rather than being reimplemented.
 var CustomDetectionRules = Spec{
 	TypeName:    "custom_detection",

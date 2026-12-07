@@ -13,10 +13,11 @@ import (
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 
 	"github.com/pushsecurity/terraform-provider-pushsecurity/internal/provider/controlspec"
+	"github.com/pushsecurity/terraform-provider-pushsecurity/internal/pushapi"
 )
 
 // TestAccAllControls_smoke applies a minimal valid rule to every one of the
-// sixteen controls and requires the follow-up plan to be empty.
+// seventeen controls and requires the follow-up plan to be empty.
 //
 // This is the test that checks the specs against the API itself rather than
 // against its published OpenAPI document.
@@ -36,6 +37,7 @@ func TestAccAllControls_smoke(t *testing.T) {
 	for _, spec := range controlspec.All {
 		t.Run(spec.TypeName, func(t *testing.T) {
 			t.Parallel()
+			skipWithoutAddOn(t, spec)
 			rule := minimalConfig(spec)
 			addr := spec.ResourceName() + ".smoke"
 
@@ -89,18 +91,26 @@ func TestAccAllControls_parallel(t *testing.T) {
 	testAccPreCheck(t)
 	log := logRequests(t)
 	t.Cleanup(func() { checkNotRateLimited(t, log) })
-	tc := parallelTestCase()
+	var specs []controlspec.Spec
+	for _, spec := range controlspec.All {
+		if why := missingAddOn(t, spec); why != "" {
+			t.Log(why)
+			continue
+		}
+		specs = append(specs, spec)
+	}
+	tc := parallelTestCase(specs)
 	tc.PreCheck = func() { testAccPreCheck(t) }
 	resource.Test(t, tc)
 }
 
-// parallelTestCase applies every control's minimal rule in one configuration,
-// requires the plan after it to be empty, and compares what each control then
-// holds with what was sent.
-func parallelTestCase() resource.TestCase {
+// parallelTestCase applies the minimal rule of every control in specs in one
+// configuration, requires the plan after it to be empty, and compares what
+// each control then holds with what was sent.
+func parallelTestCase(specs []controlspec.Spec) resource.TestCase {
 	var config strings.Builder
 	var checks, destroyed []resource.TestCheckFunc
-	for _, spec := range controlspec.All {
+	for _, spec := range specs {
 		rule := minimalConfig(spec)
 		addr := spec.ResourceName() + ".smoke"
 		config.WriteString(rule.config)
@@ -123,6 +133,35 @@ func parallelTestCase() resource.TestCase {
 			},
 		}},
 	}
+}
+
+// skipWithoutAddOn skips a test of a control behind an add-on the tenant does
+// not have. The API hides such a control, so a test of it can only fail.
+func skipWithoutAddOn(t *testing.T, spec controlspec.Spec) {
+	t.Helper()
+	if why := missingAddOn(t, spec); why != "" {
+		t.Skip(why)
+	}
+}
+
+// missingAddOn says why a control cannot be tested against this tenant, or
+// returns "" when it can. Only a control behind an add-on is asked about, and
+// only the API's answer for a path it does not serve counts as the add-on
+// being missing. Without TF_ACC nothing is asked: resource.Test skips anyway.
+func missingAddOn(t *testing.T, spec controlspec.Spec) string {
+	t.Helper()
+	if spec.AddOn == "" || os.Getenv(resource.EnvTfAcc) == "" {
+		return ""
+	}
+	client, err := pushapi.New(firstNonEmpty(os.Getenv(envBaseURL), pushapi.DefaultBaseURL), os.Getenv(envAPIKey))
+	if err != nil {
+		t.Fatalf("pushapi.New: %v", err)
+	}
+	if _, err := client.GetControlConfig(t.Context(), spec.APIName); pushapi.Refused(err) == pushapi.NoSuchEndpoint {
+		return fmt.Sprintf("%s skipped: the tenant does not have the %s add-on, so the API "+
+			"hides the control", spec.ResourceName(), spec.AddOn)
+	}
+	return ""
 }
 
 // checkNotRateLimited fails the test if the API answered any of the provider's
@@ -148,7 +187,7 @@ type minimalRule struct {
 
 // minimalConfig generates the smallest configuration the API will accept for a
 // control, driven by the spec rather than hand-written per control — otherwise
-// this test would be sixteen more blocks of transcription to keep in step.
+// this test would be seventeen more blocks of transcription to keep in step.
 //
 // The stored rule is what the provider sends for that configuration: the
 // values it sets, and those the schema plans for what it leaves out.
@@ -174,8 +213,8 @@ func minimalConfig(s controlspec.Spec) minimalRule {
 			v := placeholderFor(f)
 			rule = append(rule, fmt.Sprintf("%s = %s", f.Name, hclValue(v)))
 			stored[f.APIName] = v
-		case f.ServerDefault != nil:
-			stored[f.APIName] = f.ServerDefault
+		case f.DefaultFor(mode) != nil:
+			stored[f.APIName] = f.DefaultFor(mode)
 		}
 	}
 
@@ -197,10 +236,18 @@ func minimalConfig(s controlspec.Spec) minimalRule {
 
 // leastDemandingMode picks the mode with the fewest required fields, so that
 // the generated rule stays minimal and does not depend on placeholder text
-// being acceptable.
+// being acceptable. Between modes that require as many, it picks the one with
+// the most server defaults, so that a default that holds only in some modes,
+// as createDetections's does, is still planned and checked.
 func leastDemandingMode(s controlspec.Spec) string {
-	best, bestCost := s.Modes[0], -1
+	best, bestCost, bestDefaults := s.Modes[0], -1, 0
 	for _, m := range s.Modes {
+		defaults := 0
+		for _, f := range s.Fields {
+			if f.DefaultFor(m) != nil {
+				defaults++
+			}
+		}
 		cost := 0
 		for _, c := range s.Constraints {
 			switch c.Kind {
@@ -216,8 +263,8 @@ func leastDemandingMode(s controlspec.Spec) string {
 				}
 			}
 		}
-		if bestCost == -1 || cost < bestCost {
-			best, bestCost = m, cost
+		if bestCost == -1 || cost < bestCost || (cost == bestCost && defaults > bestDefaults) {
+			best, bestCost, bestDefaults = m, cost, defaults
 		}
 	}
 	return best
@@ -368,6 +415,7 @@ var criterionPlaceholders = map[string]string{
 	"file_extensions":              ".tfacc",
 	"browser_extension_severities": "HIGH",
 	"app_categories":               "2",
+	"domain_categories":            "24",
 	"approval_statuses":            "NOT_REVIEWED",
 	"sensitivity_levels":           "NOT_REVIEWED",
 }
@@ -384,6 +432,8 @@ func placeholderFor(f controlspec.Field) any {
 		return f.Enum[0]
 	case controlspec.TypeEnumSet:
 		return []any{f.Enum[0]}
+	case controlspec.TypeStringSet:
+		return []any{"terraform-acceptance.example.com"}
 	default:
 		return "terraform acceptance test"
 	}

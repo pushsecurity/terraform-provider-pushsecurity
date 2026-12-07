@@ -66,6 +66,12 @@ list "pushsecurity_cloned_login_page_detection" "adopted" {
   provider = pushsecurity
 }
 
+# Only for a tenant with the domain categorization add-on. Without it the API
+# hides the control, and this block would fail the query.
+# list "pushsecurity_domain_category_blocking" "adopted" {
+#   provider = pushsecurity
+# }
+
 list "pushsecurity_file_download_blocking" "adopted" {
   provider = pushsecurity
 }
@@ -292,6 +298,14 @@ import {
   provider = pushsecurity
   id       = "default"
 }
+
+# Only for a tenant with the domain categorization add-on. Without it the API
+# hides the control, and this block would fail the plan.
+# import {
+#   to       = pushsecurity_domain_category_blocking.this
+#   provider = pushsecurity
+#   id       = "default"
+# }
 
 import {
   to       = pushsecurity_file_download_blocking.this

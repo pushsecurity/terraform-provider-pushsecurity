@@ -44,9 +44,14 @@ import (
 //     identifier is assigned one; a rule sent with one keeps it.
 //   - The server fills in what a rule omitted: profileScope ["ALL"] on every
 //     control that supports it, action INCLUDE on an excludable condition sent
-//     without one, each field's server default, and the enum it derives from
-//     a custom content pattern's name. Enum sets come back in a different
-//     order from the one sent, and ignoredHosts sorted.
+//     without one, each field's server default for the rule's mode, and the
+//     enum it derives from a custom content pattern's name. A field sent on a
+//     rule whose mode it has no default for, where it has one for others, is
+//     refused, as domain category blocking refuses createDetections for OFF.
+//     Sets come back in a different order from the one sent, and control-wide
+//     lists of strings sorted.
+//   - A control behind an add-on is hidden, as a path the API does not serve
+//     is, from a tenant that hideAddOns says lacks it.
 //   - Employees are listed with an email filter that returns every address
 //     containing the one asked for, spelled in the same case, exact filters
 //     on licence and ChatOps, and a groups filter that keeps only employees
@@ -101,6 +106,8 @@ type tenantStub struct {
 	controls map[string]*controlDoc      // by endpoint path
 	nextRule int
 	puts     map[string]int // PUT requests by control API name
+
+	withoutAddOns bool // the tenant has none of the paid add-ons
 
 	employees  []pushapi.Employee
 	nextEmp    int
@@ -171,6 +178,9 @@ func (s *tenantStub) handler() http.Handler {
 		// As the API does, the route is checked before the key: a path or
 		// method it does not serve is refused whatever the key.
 		serve := s.route(r)
+		if spec, ok := s.specs[r.URL.Path]; ok && spec.AddOn != "" && s.withoutAddOns {
+			serve = nil
+		}
 		if serve == nil {
 			refuse(w, http.StatusForbidden, "MissingAuthenticationTokenException",
 				map[string]string{"message": "Missing Authentication Token"})
@@ -292,6 +302,10 @@ func (s *tenantStub) serveControl(w http.ResponseWriter, r *http.Request, spec c
 			})
 			return
 		}
+		if errs := refusedFields(spec, &doc); len(errs) > 0 {
+			invalidInput(w, errs)
+			return
+		}
 		s.store(spec, &doc)
 		s.puts[spec.APIName]++
 		writeJSON(w, http.StatusOK, s.document(spec))
@@ -339,12 +353,13 @@ func (s *tenantStub) store(spec controlspec.Spec, doc *controlDoc) {
 		}
 		rule["criteria"] = crit
 
+		mode, _ := rule["mode"].(string)
 		for _, f := range spec.Fields {
 			v, present := rule[f.APIName]
 			switch {
-			case !present && f.ServerDefault != nil:
-				rule[f.APIName] = f.ServerDefault
-			case present && f.Type == controlspec.TypeEnumSet:
+			case !present && f.DefaultFor(mode) != nil:
+				rule[f.APIName] = f.DefaultFor(mode)
+			case present && (f.Type == controlspec.TypeEnumSet || f.Type == controlspec.TypeStringSet):
 				// The API does not promise to preserve the order of a set,
 				// and a stub that happened to would let a list sneak through.
 				if items, ok := v.([]any); ok {
@@ -397,6 +412,33 @@ func (s *tenantStub) store(spec controlspec.Spec, doc *controlDoc) {
 	}
 
 	s.controls[spec.Path()] = doc
+}
+
+// refusedFields is the validation document for the fields the API refuses in a
+// control configuration. The stub checks only one rule: a field that has a
+// server default in some modes is refused in the others. The provider's own
+// checks catch the rest during plan, and the stub would only repeat them.
+func refusedFields(spec controlspec.Spec, doc *controlDoc) map[string]any {
+	errs := map[string]any{}
+	for i, rule := range doc.Rules {
+		mode, _ := rule["mode"].(string)
+		for _, f := range spec.Fields {
+			if _, present := rule[f.APIName]; present && len(f.ServerDefaultModes) > 0 &&
+				!slices.Contains(f.ServerDefaultModes, mode) {
+				fieldError(errs, fmt.Sprintf("%s must not be provided when mode is %s",
+					f.APIName, mode), "rules", strconv.Itoa(i), "_schema")
+			}
+		}
+	}
+	return errs
+}
+
+// hideAddOns makes the tenant one without any paid add-on, so that the
+// controls behind one are hidden from it.
+func (s *tenantStub) hideAddOns() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.withoutAddOns = true
 }
 
 // seedControl writes rules straight into the tenant, without Terraform, and

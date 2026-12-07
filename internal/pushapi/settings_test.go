@@ -126,3 +126,83 @@ func TestUpdateSettingsValidationErrorNamesTheField(t *testing.T) {
 		t.Errorf("field errors = %+v, want one against monitoredDomains", fields)
 	}
 }
+
+func TestGetSettingsParsesBranding(t *testing.T) {
+	c := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"monitoredDomains":[],"monitorAllDomains":true,"branding":{` +
+			`"logoId":null,"borderColor":"#EE4323","buttonColor":"#FF9D29","linkColor":"#02B0E6",` +
+			`"helpLinkHidden":true,"helpLinkText":null,"helpLinkUrl":null,` +
+			`"alignment":"CENTRE","theme":"DARK"}}`))
+	}))
+	s, err := c.GetSettings(context.Background())
+	if err != nil {
+		t.Fatalf("GetSettings: %v", err)
+	}
+	b := s.Branding
+	if b == nil {
+		t.Fatal("Branding = nil, want the tenant's branding")
+	}
+	if b.BorderColor != "#EE4323" || b.Alignment != "CENTRE" || b.Theme != "DARK" || !b.HelpLinkHidden {
+		t.Errorf("Branding = %+v", *b)
+	}
+	if b.LogoID != nil || b.HelpLinkText != nil || b.HelpLinkURL != nil {
+		t.Errorf("Branding = %+v, want a nil logo, help link text and URL", *b)
+	}
+}
+
+// TestUpdateSettingsBrandingBody: a branding update names only the settings
+// it sets, and the help link always goes as all three, with a part that is
+// nil sent as an explicit null so that it is reset rather than left alone.
+func TestUpdateSettingsBrandingBody(t *testing.T) {
+	light, text := "LIGHT", "Ask IT"
+	cases := []struct {
+		name string
+		in   BrandingUpdate
+		want map[string]any
+	}{
+		{
+			name: "one setting",
+			in:   BrandingUpdate{Theme: &light},
+			want: map[string]any{"theme": "LIGHT"},
+		},
+		{
+			name: "hidden help link",
+			in:   BrandingUpdate{HelpLink: &HelpLinkUpdate{Hidden: true}},
+			want: map[string]any{"helpLinkHidden": true, "helpLinkText": nil, "helpLinkUrl": nil},
+		},
+		{
+			name: "shown help link with the default URL",
+			in:   BrandingUpdate{HelpLink: &HelpLinkUpdate{Text: &text}},
+			want: map[string]any{"helpLinkHidden": false, "helpLinkText": "Ask IT", "helpLinkUrl": nil},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var got map[string]any
+			c := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				raw, _ := io.ReadAll(r.Body)
+				if err := json.Unmarshal(raw, &got); err != nil {
+					t.Errorf("body %q is not a JSON object: %v", raw, err)
+				}
+				_, _ = w.Write([]byte(`{"monitoredDomains":[],"monitorAllDomains":false}`))
+			}))
+			in := tc.in
+			if _, err := c.UpdateSettings(context.Background(), SettingsUpdate{Branding: &in}); err != nil {
+				t.Fatalf("UpdateSettings: %v", err)
+			}
+			if want := map[string]any{"branding": tc.want}; !reflect.DeepEqual(got, want) {
+				t.Errorf("body = %#v, want %#v", got, want)
+			}
+		})
+	}
+}
+
+func TestUpdateSettingsRefusesAnEmptyBrandingUpdate(t *testing.T) {
+	c := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("an empty branding update reached the API")
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	if _, err := c.UpdateSettings(context.Background(), SettingsUpdate{Branding: &BrandingUpdate{}}); err == nil {
+		t.Error("UpdateSettings with an empty branding update: want an error")
+	}
+}
