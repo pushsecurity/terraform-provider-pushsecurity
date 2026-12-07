@@ -37,6 +37,10 @@ Each entry says what such a change means for an existing configuration.
   attempt turns out to have landed. Nothing changes for existing
   configurations.
 
+- Built with Go 1.26.11, which fixes a crash in the Go HTTP/1 server
+  ([GO-2026-6859](https://pkg.go.dev/vuln/GO-2026-6859)). Nothing changes for
+  existing configurations.
+
 ### Documentation
 
 - `base_url` and `PUSH_BASE_URL` document the API for tenants in the US region,

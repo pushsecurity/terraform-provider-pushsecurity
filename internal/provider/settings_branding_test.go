@@ -1,10 +1,13 @@
 package provider
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"reflect"
 	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
@@ -344,6 +347,190 @@ resource "pushsecurity_settings" "this" {
 	if got := stub.branding()["helpLinkUrl"]; got != defaultHelpLinkURL {
 		t.Errorf("helpLinkUrl = %v after a refused update, want the default", got)
 	}
+}
+
+// TestAccSettings_brandingRoundTrip sets every branding setting the provider
+// manages to a value the tenant does not hold, hides the help link, imports,
+// and puts the tenant's branding back afterwards. An empty plan after each
+// apply shows that the API stores what the provider sends as it was written.
+func TestAccSettings_brandingRoundTrip(t *testing.T) {
+	if os.Getenv(resource.EnvTfAcc) == "" {
+		t.Skipf("acceptance test; set %s to run it", resource.EnvTfAcc)
+	}
+	testAccPreCheck(t)
+	tc := brandingRoundTripCase(t)
+	tc.PreCheck = func() { testAccPreCheck(t) }
+	resource.Test(t, tc)
+}
+
+// TestSettings_brandingRoundTripOffline runs the acceptance test's steps
+// against the stub tenant.
+func TestSettings_brandingRoundTripOffline(t *testing.T) {
+	stub := offlineTenant(t)
+	stub.seedSettings([]string{"example.com"}, true)
+	resource.UnitTest(t, brandingRoundTripCase(t))
+}
+
+// brandingRoundTripCase reads the branding of the tenant PUSH_API_KEY points
+// at, and returns steps that change all of it. It puts that branding back when
+// the test ends, whether or not the steps pass.
+func brandingRoundTripCase(t *testing.T) resource.TestCase {
+	t.Helper()
+	client, err := pushapi.New(os.Getenv(envBaseURL), os.Getenv(envAPIKey))
+	if err != nil {
+		t.Fatalf("building a client: %v", err)
+	}
+	settings, err := client.GetSettings(t.Context())
+	if err != nil {
+		t.Fatalf("reading the tenant's settings: %v", err)
+	}
+	if settings.Branding == nil {
+		t.Fatal("the API serves no branding settings")
+	}
+	before := *settings.Branding
+	t.Cleanup(func() { restoreBranding(t, client, before) })
+
+	// Each value differs from the tenant's, so every one is sent. The colors
+	// are lower case, and the URL has a mixed-case path, a query and a
+	// fragment, to show the API stores them as written.
+	other := func(have, a, b string) string {
+		if strings.EqualFold(have, a) {
+			return b
+		}
+		return a
+	}
+	deref := func(s *string) string {
+		if s == nil {
+			return ""
+		}
+		return *s
+	}
+	want := pushapi.Branding{
+		LogoID:         before.LogoID,
+		BorderColor:    other(before.BorderColor, "#1a2b3c", "#2b3c4d"),
+		ButtonColor:    other(before.ButtonColor, "#4d5e6f", "#5e6f7a"),
+		LinkColor:      other(before.LinkColor, "#7a8b9c", "#8b9cad"),
+		Alignment:      other(before.Alignment, "LEFT", "CENTRE"),
+		Theme:          other(before.Theme, "LIGHT", "DARK"),
+		HelpLinkHidden: false,
+	}
+	text := other(deref(before.HelpLinkText), "Terraform acceptance test", "Terraform acceptance test, again")
+	link := other(deref(before.HelpLinkURL),
+		"https://example.com/TFAcc/help?topic=push#why", "https://example.com/TFAcc/again?topic=push#why")
+	want.HelpLinkText, want.HelpLinkURL = &text, &link
+
+	config := func(helpLink string) string {
+		return fmt.Sprintf(`
+resource "pushsecurity_settings" "this" {
+  branding = {
+    border_color = %q
+    button_color = %q
+    link_color   = %q
+    alignment    = %q
+    theme        = %q
+%s
+  }
+}
+`, want.BorderColor, want.ButtonColor, want.LinkColor, want.Alignment, want.Theme, helpLink)
+	}
+	shown := config(fmt.Sprintf("    help_link_hidden = false\n    help_link_text   = %q\n    help_link_url    = %q",
+		text, link))
+	hidden := config("    help_link_hidden = true")
+	wantHidden := want
+	wantHidden.HelpLinkHidden, wantHidden.HelpLinkText, wantHidden.HelpLinkURL = true, nil, nil
+
+	return resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: shown,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(settingsAddr, "branding.border_color", want.BorderColor),
+					resource.TestCheckResourceAttr(settingsAddr, "branding.button_color", want.ButtonColor),
+					resource.TestCheckResourceAttr(settingsAddr, "branding.link_color", want.LinkColor),
+					resource.TestCheckResourceAttr(settingsAddr, "branding.alignment", want.Alignment),
+					resource.TestCheckResourceAttr(settingsAddr, "branding.theme", want.Theme),
+					resource.TestCheckResourceAttr(settingsAddr, "branding.help_link_hidden", "false"),
+					resource.TestCheckResourceAttr(settingsAddr, "branding.help_link_text", text),
+					resource.TestCheckResourceAttr(settingsAddr, "branding.help_link_url", link),
+					checkStoredBranding(client, want),
+				),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PostApplyPostRefresh: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()},
+				},
+			},
+			{
+				Config: hidden,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(settingsAddr, "branding.help_link_hidden", "true"),
+					resource.TestCheckNoResourceAttr(settingsAddr, "branding.help_link_text"),
+					resource.TestCheckNoResourceAttr(settingsAddr, "branding.help_link_url"),
+					checkStoredBranding(client, wantHidden),
+				),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PostApplyPostRefresh: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()},
+				},
+			},
+			{
+				ResourceName:                         settingsAddr,
+				ImportState:                          true,
+				ImportStateId:                        "default",
+				ImportStateVerify:                    true,
+				ImportStateVerifyIdentifierAttribute: "monitor_all_domains",
+			},
+		},
+	}
+}
+
+// checkStoredBranding asserts that the tenant holds exactly this branding.
+func checkStoredBranding(client *pushapi.Client, want pushapi.Branding) resource.TestCheckFunc {
+	return func(*terraform.State) error {
+		settings, err := client.GetSettings(context.Background())
+		if err != nil {
+			return fmt.Errorf("reading the tenant's settings: %w", err)
+		}
+		if settings.Branding == nil || !reflect.DeepEqual(*settings.Branding, want) {
+			return fmt.Errorf("the tenant holds branding %s, want %s",
+				brandingString(settings.Branding), brandingString(&want))
+		}
+		return nil
+	}
+}
+
+// restoreBranding puts back the branding the test found. A help link that
+// showed the Push defaults goes back with them written out, which reads the
+// same.
+func restoreBranding(t *testing.T, client *pushapi.Client, b pushapi.Branding) {
+	t.Helper()
+	update := pushapi.BrandingUpdate{
+		BorderColor: &b.BorderColor,
+		ButtonColor: &b.ButtonColor,
+		LinkColor:   &b.LinkColor,
+		Alignment:   &b.Alignment,
+		Theme:       &b.Theme,
+		HelpLink:    &pushapi.HelpLinkUpdate{Hidden: b.HelpLinkHidden, Text: b.HelpLinkText, URL: b.HelpLinkURL},
+	}
+	// The test's context is cancelled before cleanups run.
+	after, err := client.UpdateSettings(context.Background(), pushapi.SettingsUpdate{Branding: &update})
+	if err != nil {
+		t.Errorf("putting the tenant's branding back to %s: %v", brandingString(&b), err)
+		return
+	}
+	if after.Branding == nil || !reflect.DeepEqual(*after.Branding, b) {
+		t.Errorf("the tenant's branding is %s after putting it back, want %s",
+			brandingString(after.Branding), brandingString(&b))
+	}
+}
+
+func brandingString(b *pushapi.Branding) string {
+	if b == nil {
+		return "<none>"
+	}
+	raw, err := json.Marshal(b)
+	if err != nil {
+		return fmt.Sprintf("%+v", *b)
+	}
+	return string(raw)
 }
 
 // TestCanonicalHelpLinkURL holds the check to the rewrites the API makes:
