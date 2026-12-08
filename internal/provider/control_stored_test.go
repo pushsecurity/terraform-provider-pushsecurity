@@ -16,6 +16,7 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
+	"golang.org/x/time/rate"
 
 	"github.com/pushsecurity/terraform-provider-pushsecurity/internal/provider/controlspec"
 	"github.com/pushsecurity/terraform-provider-pushsecurity/internal/pushapi"
@@ -113,6 +114,13 @@ func seedStoredRules(t *testing.T, spec controlspec.Spec, rules ...map[string]an
 	return ids
 }
 
+// tenantPace paces the tests' own requests to the tenant. The API throttles
+// them against the same key as the provider's, and offline a test's checks
+// arrive all at once, which can leave the provider's next requests none of
+// the budget. It keeps the client's pace, requestRate in internal/pushapi:
+// two senders at that pace fit inside the API's usage plan together.
+var tenantPace = rate.NewLimiter(5, 5)
+
 // tenantRequest makes a request to the tenant the provider is configured
 // for, through the same environment variables, and decodes the response into
 // out when out is non-nil.
@@ -120,6 +128,8 @@ func seedStoredRules(t *testing.T, spec controlspec.Spec, rules ...map[string]an
 // Only GET and PUT go through it, and both are idempotent, so it retries what
 // the client retries: 409 from configuration writes the API serialises, 429
 // and server errors.
+//
+// It keeps to tenantPace, as the client keeps to its own pace.
 func tenantRequest(method, path string, body, out any) error {
 	base := strings.TrimRight(firstNonEmpty(os.Getenv(envBaseURL), pushapi.DefaultBaseURL), "/")
 	var payload []byte
@@ -132,6 +142,9 @@ func tenantRequest(method, path string, body, out any) error {
 	client := &http.Client{Timeout: 30 * time.Second}
 
 	for attempt := 1; ; attempt++ {
+		if err := tenantPace.Wait(context.Background()); err != nil {
+			return err
+		}
 		req, err := http.NewRequestWithContext(context.Background(), method, base+path, bytes.NewReader(payload))
 		if err != nil {
 			return err
