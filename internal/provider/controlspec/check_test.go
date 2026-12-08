@@ -167,6 +167,71 @@ func TestConstraintsOnABooleanBeingFalse(t *testing.T) {
 	}
 }
 
+// TestDomainCategoryBlockingSeverity covers severity, which the API demands
+// when createDetections is true and refuses otherwise, an unset
+// createDetections counting as false. On an OFF rule both are refused for
+// the mode, and that is the only thing said about them.
+func TestDomainCategoryBlockingSeverity(t *testing.T) {
+	msg := []string{"title", "subtext"}
+	for _, tc := range []struct {
+		name string
+		rule fakeRule
+		// want is each violation as its field and a fragment of its summary.
+		want [][2]string
+	}{
+		{"MONITOR detections with severity", rule("MONITOR", "create_detections", "severity"), nil},
+		{"MONITOR detections without severity", rule("MONITOR", "create_detections"),
+			[][2]string{{"severity", "is required when `create_detections` is true"}}},
+		{"MONITOR no detections with severity",
+			rule("MONITOR", "severity").withFalse("create_detections"),
+			[][2]string{{"severity", "must not be set unless `create_detections` is true"}}},
+		{"MONITOR detections unset with severity", rule("MONITOR", "severity"),
+			[][2]string{{"severity", "must not be set unless `create_detections` is true"}}},
+		{"MONITOR no detections", rule("MONITOR").withFalse("create_detections"), nil},
+		{"MONITOR bare", rule("MONITOR"), nil},
+		{"BLOCK detections with severity",
+			rule("BLOCK", append(msg, "create_detections", "severity")...), nil},
+		{"WARN detections unset with severity",
+			rule("WARN", append(msg, "button_text", "display_frequency", "severity")...),
+			[][2]string{{"severity", "must not be set unless `create_detections` is true"}}},
+		{"OFF bare", rule("OFF"), nil},
+		{"OFF detections without severity", rule("OFF", "create_detections"),
+			[][2]string{{"create_detections", "must not be set for mode OFF"}}},
+		{"OFF detections false", rule("OFF").withFalse("create_detections"),
+			[][2]string{{"create_detections", "must not be set for mode OFF"}}},
+		{"OFF severity alone", rule("OFF", "severity"),
+			[][2]string{{"severity", "must not be set for mode OFF"}}},
+		{"OFF ignored domains", rule("OFF", "ignored_domains"),
+			[][2]string{{"ignored_domains", "must not be set for mode OFF"}}},
+		{"WARN without its message", rule("WARN"), [][2]string{
+			{"title", "is required"}, {"subtext", "is required"},
+			{"button_text", "is required"}, {"display_frequency", "is required"},
+		}},
+		{"BLOCK with the warning's fields",
+			rule("BLOCK", append(msg, "button_text", "display_frequency")...), [][2]string{
+				{"button_text", "must not be set for mode BLOCK"},
+				{"display_frequency", "must not be set for mode BLOCK"},
+			}},
+		{"MONITOR with a message", rule("MONITOR", msg...), [][2]string{
+			{"title", "must not be set for mode MONITOR"},
+			{"subtext", "must not be set for mode MONITOR"},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := DomainCategoryBlocking.CheckRule(tc.rule)
+			if len(got) != len(tc.want) {
+				t.Fatalf("violations = %+v, want %d: %q", got, len(tc.want), tc.want)
+			}
+			for i, w := range tc.want {
+				if got[i].Field != w[0] || !strings.Contains(got[i].Summary, w[1]) {
+					t.Errorf("violation %d = %s: %q, want %s: %q", i, got[i].Field,
+						got[i].Summary, w[0], w[1])
+				}
+			}
+		})
+	}
+}
+
 // TestForbiddenWhenFieldFalseKeepsToItsModes pins the mode scoping: outside
 // BLOCK, a banner's button_text is governed by the mode rules alone.
 func TestForbiddenWhenFieldFalseKeepsToItsModes(t *testing.T) {

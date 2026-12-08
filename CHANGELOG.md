@@ -4,6 +4,49 @@ Every release is a beta until the provider is generally available, and a beta
 may change resources, attributes and behaviour without a deprecation period.
 Each entry says what such a change means for an existing configuration.
 
+## 0.1.0-beta.3 (2026-12-08)
+
+### Resources
+
+- `pushsecurity_domain_category_blocking`, the domain category blocking
+  control: whether browsing to domains in chosen categories is monitored,
+  warned on or blocked, with a list resource for `terraform query`. It needs
+  the domain categorization add-on; without it the API hides the control, and
+  the error says so. Existing configurations are unaffected.
+
+### Attributes
+
+- `pushsecurity_settings` has `branding`: the colors, alignment, theme and help
+  link of Push banners and block pages. As with the resource's other
+  attributes, each setting is managed only while it is set, so an existing
+  configuration leaves the tenant's branding alone. The logo is uploaded in the
+  console and is not managed here.
+
+### Fixes
+
+- `pushsecurity_account_condition_enforcement` accepts `GOOGLE_WORKSPACE` in
+  `criteria.app_types`. Until now a configuration holding it, including one
+  generated from a tenant whose rules use it, failed plan. Nothing else
+  changes.
+
+- A write the API times out on (HTTP 504, or a dropped connection) no longer
+  fails the apply when it can be safely retried. Adding a blocked URL, creating
+  an employee and merging employees are retried, since repeating them does no
+  more than doing them once. A custom detection create that times out and does
+  not appear is sent again, up to three times, and adopted if an earlier
+  attempt turns out to have landed. Nothing changes for existing
+  configurations.
+
+- Built with Go 1.26.11, which fixes a crash in the Go HTTP/1 server
+  ([GO-2026-6859](https://pkg.go.dev/vuln/GO-2026-6859)). Nothing changes for
+  existing configurations.
+
+### Documentation
+
+- `base_url` and `PUSH_BASE_URL` document the API for tenants in the US region,
+  `https://us1.api.pushsecurity.com`. The default still serves tenants in the
+  EU region, so nothing changes for existing configurations.
+
 ## 0.1.0-beta.2 (2026-11-02)
 
 ### Resources

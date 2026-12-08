@@ -25,7 +25,8 @@ import (
 )
 
 // settingsResource implements pushsecurity_settings: the tenant-wide settings that
-// decide which domains Push monitors as the organisation's.
+// decide which domains Push monitors as the organisation's, and how Push
+// banners and block pages look.
 //
 // There is one settings document per tenant and the API cannot delete it, so
 // this is a singleton like the control resources. Two things set it apart
@@ -50,13 +51,15 @@ var (
 	_ resource.ResourceWithImportState      = &settingsResource{}
 	_ resource.ResourceWithConfigValidators = &settingsResource{}
 	_ resource.ResourceWithModifyPlan       = &settingsResource{}
+	_ resource.ResourceWithValidateConfig   = &settingsResource{}
 )
 
 func newSettingsResource() resource.Resource { return &settingsResource{} }
 
 type settingsModel struct {
-	MonitoredDomains  types.Set  `tfsdk:"monitored_domains"`
-	MonitorAllDomains types.Bool `tfsdk:"monitor_all_domains"`
+	MonitoredDomains  types.Set    `tfsdk:"monitored_domains"`
+	MonitorAllDomains types.Bool   `tfsdk:"monitor_all_domains"`
+	Branding          types.Object `tfsdk:"branding"`
 }
 
 func (r *settingsResource) Metadata(_ context.Context, _ resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -66,7 +69,8 @@ func (r *settingsResource) Metadata(_ context.Context, _ resource.MetadataReques
 func (r *settingsResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Manages the tenant's settings: the domains Push monitors as " +
-			"belonging to your organisation, and whether it monitors every domain.\n\n" +
+			"belonging to your organisation, whether it monitors every domain, and how Push " +
+			"banners and block pages look.\n\n" +
 			"There is one settings document per tenant. Each attribute is managed only " +
 			"while it is set: leave one out and the provider reads it, and leaves it to the " +
 			"console.\n\n" +
@@ -109,19 +113,30 @@ func (r *settingsResource) Schema(_ context.Context, _ resource.SchemaRequest, r
 					"`monitored_domains`. A new tenant starts with it on.",
 				PlanModifiers: []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
 			},
+			"branding": brandingSchema(),
 		},
 	}
 }
 
 func (r *settingsResource) ConfigValidators(context.Context) []resource.ConfigValidator {
 	return []resource.ConfigValidator{
-		// The API refuses a change that names neither, and a resource that
+		// The API refuses a change that names nothing, and a resource that
 		// manages nothing is a mistake rather than a choice.
 		resourcevalidator.AtLeastOneOf(
 			path.MatchRoot("monitored_domains"),
 			path.MatchRoot("monitor_all_domains"),
+			path.MatchRoot("branding"),
 		),
 	}
+}
+
+func (r *settingsResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	var branding types.Object
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("branding"), &branding)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	resp.Diagnostics.Append(validateBranding(branding)...)
 }
 
 func (r *settingsResource) IdentitySchema(ctx context.Context, req resource.IdentitySchemaRequest, resp *resource.IdentitySchemaResponse) {
@@ -137,8 +152,9 @@ func (r *settingsResource) Configure(_ context.Context, req resource.ConfigureRe
 	r.client = client
 }
 
-// ModifyPlan warns when a plan removes monitored domains, because what that
-// does to the tenant's accounts is nowhere in the diff.
+// ModifyPlan settles the help link in the plan, and warns when a plan removes
+// monitored domains, because what that does to the tenant's accounts is
+// nowhere in the diff.
 //
 // A create needs this most. It adopts settings the tenant already has, and its
 // plan shows only the configured list, not the domains the apply will remove
@@ -147,6 +163,21 @@ func (r *settingsResource) ModifyPlan(ctx context.Context, req resource.ModifyPl
 	if req.Plan.Raw.IsNull() || r.client == nil {
 		// A destroy, which changes nothing, or a plan made before the
 		// provider is configured.
+		return
+	}
+
+	var configBranding, plannedBranding types.Object
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("branding"), &configBranding)...)
+	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("branding"), &plannedBranding)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	settled, diags := planHelpLink(configBranding, plannedBranding)
+	resp.Diagnostics.Append(diags...)
+	if !settled.Equal(plannedBranding) {
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("branding"), settled)...)
+	}
+	if resp.Diagnostics.HasError() {
 		return
 	}
 
@@ -246,14 +277,15 @@ func storedSettings(ctx context.Context, stored *pushapi.Settings) (settingsMode
 	return settingsModel{
 		MonitoredDomains:  domains,
 		MonitorAllDomains: types.BoolValue(stored.MonitorAllDomains),
+		Branding:          storedBranding(stored.Branding),
 	}, diags
 }
 
 func (r *settingsResource) Delete(_ context.Context, _ resource.DeleteRequest, resp *resource.DeleteResponse) {
 	resp.Diagnostics.AddWarning(
 		"The settings are left as they are",
-		"Terraform has stopped managing the tenant's settings. The monitored domains and "+
-			"monitor_all_domains are unchanged.\n\n"+
+		"Terraform has stopped managing the tenant's settings. The monitored domains, "+
+			"monitor_all_domains and branding are unchanged.\n\n"+
 			"The settings cannot be deleted, and this provider does not reset them on destroy: "+
 			"clearing the monitored domains would unmark every account Push holds on them. To "+
 			"change them deliberately, apply the values you want before removing the resource.",
@@ -294,10 +326,28 @@ func (r *settingsResource) write(ctx context.Context, config, plan settingsModel
 		v := config.MonitorAllDomains.ValueBool()
 		update.MonitorAllDomains = &v
 	}
+	if !config.Branding.IsNull() {
+		priorBranding := types.ObjectNull(brandingAttrTypes)
+		if prior != nil {
+			priorBranding = prior.Branding
+		}
+		current := priorBranding
+		if (current.IsNull() || current.IsUnknown()) && helpLinkConfigured(config.Branding) {
+			// The help link goes as a whole, and a part left out keeps the
+			// tenant's value, so a first write has to read it.
+			held, err := r.client.GetSettings(ctx)
+			if err != nil {
+				r.addAPIError(diags, "read", err)
+				return
+			}
+			current = storedBranding(held.Branding)
+		}
+		update.Branding = brandingChange(config.Branding, priorBranding, current)
+	}
 
 	var stored *pushapi.Settings
 	var err error
-	if update.MonitoredDomains == nil && update.MonitorAllDomains == nil {
+	if update.MonitoredDomains == nil && update.MonitorAllDomains == nil && update.Branding == nil {
 		// Nothing configured differs from what the tenant held, and the API
 		// refuses an empty change, so read instead.
 		stored, err = r.client.GetSettings(ctx)
@@ -305,6 +355,7 @@ func (r *settingsResource) write(ctx context.Context, config, plan settingsModel
 		tflog.Debug(ctx, "updating settings", map[string]any{
 			"monitored_domains":   update.MonitoredDomains != nil,
 			"monitor_all_domains": update.MonitorAllDomains != nil,
+			"branding":            update.Branding != nil,
 		})
 		stored, err = r.client.UpdateSettings(ctx, update)
 	}
@@ -318,9 +369,16 @@ func (r *settingsResource) write(ctx context.Context, config, plan settingsModel
 	if diags.HasError() {
 		return
 	}
+	if !config.Branding.IsNull() && stored.Branding == nil {
+		diags.AddAttributeError(path.Root("branding"), "No branding in the API's response",
+			"The Push API returned the settings without branding, so it cannot be managed "+
+				"against this API. Remove branding from the configuration.")
+		return
+	}
 	result := settingsModel{
 		MonitoredDomains:  domains,
 		MonitorAllDomains: types.BoolValue(stored.MonitorAllDomains),
+		Branding:          appliedBranding(config.Branding, plan.Branding, stored.Branding),
 	}
 	// An attribute left out of configuration was planned as the value in
 	// state. Keep that, so that a console change landing between plan and
@@ -336,9 +394,33 @@ func (r *settingsResource) write(ctx context.Context, config, plan settingsModel
 	diags.Append(state.Set(ctx, result)...)
 }
 
+// helpLinkConfigured reports whether configuration sets any part of the help
+// link.
+func helpLinkConfigured(branding types.Object) bool {
+	if branding.IsNull() || branding.IsUnknown() {
+		return false
+	}
+	attrs := branding.Attributes()
+	for _, name := range []string{"help_link_hidden", "help_link_text", "help_link_url"} {
+		if !attrs[name].IsNull() {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *settingsResource) addAPIError(diags *diag.Diagnostics, op string, err error) {
 	if fields, ok := pushapi.Validation(err); ok && len(fields) > 0 {
-		addFieldErrors(diags, "Push API rejected the settings", fields, map[string]string{
+		const summary = "Push API rejected the settings"
+		var others []pushapi.FieldError
+		for _, f := range fields {
+			if p, ok := brandingErrorPath(f); ok {
+				diags.AddAttributeError(p, summary, f.AttributePath()+": "+f.Message)
+				continue
+			}
+			others = append(others, f)
+		}
+		addFieldErrors(diags, summary, others, map[string]string{
 			"monitoredDomains":  "monitored_domains",
 			"monitorAllDomains": "monitor_all_domains",
 		})

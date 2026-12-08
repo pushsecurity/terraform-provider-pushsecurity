@@ -1,8 +1,11 @@
 package provider
 
 import (
+	"context"
 	"fmt"
 	"regexp"
+	"slices"
+	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/setvalidator"
@@ -12,6 +15,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/listdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/objectdefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/setdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
@@ -186,7 +190,16 @@ func buildFieldAttribute(f controlspec.Field) schema.Attribute {
 			Optional:            !f.Required,
 			MarkdownDescription: desc,
 		}
-		if b, ok := f.ServerDefault.(bool); ok {
+		b, ok := f.ServerDefault.(bool)
+		switch {
+		case ok && len(f.ServerDefaultModes) > 0:
+			// Only rule fields have a mode to depend on, and only they set
+			// ServerDefaultModes.
+			a.Computed = true
+			a.PlanModifiers = []planmodifier.Bool{modeDefaultBool{value: b, modes: f.ServerDefaultModes}}
+			a.MarkdownDescription += fmt.Sprintf(" Defaults to `%t` for mode %s, and must not be "+
+				"set for any other.", b, controlspec.Backticked(f.ServerDefaultModes))
+		case ok:
 			a.Computed = true
 			a.Default = booldefault.StaticBool(b)
 			a.MarkdownDescription += fmt.Sprintf(" Defaults to `%t`.", b)
@@ -221,6 +234,26 @@ func buildFieldAttribute(f controlspec.Field) schema.Attribute {
 				setvalidator.ValueStringsAre(stringvalidator.OneOf(f.Enum...)),
 				setvalidator.SizeAtLeast(1),
 			},
+		}
+
+	case controlspec.TypeStringSet:
+		// At least one value: the provider reads an empty list back as null,
+		// as it means the same as none, so an empty set in configuration would
+		// not survive the apply. Leaving the attribute out says the same.
+		vs := []validator.Set{setvalidator.SizeAtLeast(1)}
+		if f.MaxItems > 0 {
+			vs = []validator.Set{setvalidator.SizeBetween(1, f.MaxItems)}
+			desc += fmt.Sprintf(" Between 1 and %d values.", f.MaxItems)
+		}
+		if f.Values != controlspec.PlainValues {
+			vs = append(vs, setvalidator.ValueStringsAre(valueValidator{f}))
+		}
+		return schema.SetAttribute{
+			ElementType:         types.StringType,
+			Required:            f.Required,
+			Optional:            !f.Required,
+			MarkdownDescription: desc,
+			Validators:          vs,
 		}
 
 	default: // controlspec.TypeString
@@ -308,7 +341,7 @@ func buildCriteriaAttributes(s controlspec.Spec) map[string]schema.Attribute {
 		}
 		if c.Values != controlspec.PlainValues {
 			matchesValidators = append(matchesValidators,
-				setvalidator.ValueStringsAre(criterionValueValidator{c}))
+				setvalidator.ValueStringsAre(valueValidator{c}))
 		}
 		if c.ResolvesEmails() {
 			matchesDesc = fmt.Sprintf("Between 1 and %d employee email addresses. ",
@@ -398,6 +431,13 @@ func buildGlobalAttributes(s controlspec.Spec) map[string]schema.Attribute {
 				a.Validators = []validator.Set{setvalidator.SizeAtMost(g.MaxItems)}
 				a.MarkdownDescription += fmt.Sprintf(" At most %d entries.", g.MaxItems)
 			}
+			if g.Values != controlspec.PlainValues {
+				a.Validators = append(a.Validators, setvalidator.ValueStringsAre(valueValidator{g}))
+			}
+			if g.UniqueIgnoringCase {
+				a.Validators = append(a.Validators, uniqueIgnoringCaseValidator{})
+				a.MarkdownDescription += " No two entries may differ only in case."
+			}
 			attrs[g.Name] = a
 		}
 	}
@@ -419,7 +459,7 @@ func ruleObjectType(s controlspec.Spec) types.ObjectType {
 		switch f.Type {
 		case controlspec.TypeBool:
 			attrTypes[f.Name] = types.BoolType
-		case controlspec.TypeEnumSet:
+		case controlspec.TypeEnumSet, controlspec.TypeStringSet:
 			attrTypes[f.Name] = types.SetType{ElemType: types.StringType}
 		default:
 			attrTypes[f.Name] = types.StringType
@@ -521,4 +561,48 @@ func globalObjectType(g controlspec.Global) types.ObjectType {
 		}
 	}
 	return types.ObjectType{AttrTypes: inner}
+}
+
+// modeDefaultBool plans a rule field the configuration leaves out as the
+// value the server substitutes for it in the modes where it substitutes one,
+// and as null in every other mode, where the API refuses the field. A static
+// default cannot say that: it would plan the value in every mode, and the
+// write would then send it where it is refused.
+//
+// It decides from the rule's own mode, read from the plan beside it, and
+// never from prior state or the value Terraform proposes. Both belong to the
+// rule's position in the list rather than to the rule, as the comment on the
+// id attribute explains, so a rule inserted ahead of this one would otherwise
+// inherit the value of the rule it displaced.
+type modeDefaultBool struct {
+	value bool
+	modes []string
+}
+
+func (m modeDefaultBool) Description(context.Context) string {
+	return fmt.Sprintf("Defaults to %t for mode %s, and to null for any other.",
+		m.value, strings.Join(m.modes, ", "))
+}
+
+func (m modeDefaultBool) MarkdownDescription(ctx context.Context) string {
+	return m.Description(ctx)
+}
+
+func (m modeDefaultBool) PlanModifyBool(ctx context.Context, req planmodifier.BoolRequest, resp *planmodifier.BoolResponse) {
+	if !req.ConfigValue.IsNull() {
+		return
+	}
+	var mode types.String
+	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, req.Path.ParentPath().AtName("mode"), &mode)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	switch {
+	case mode.IsUnknown():
+		resp.PlanValue = types.BoolUnknown()
+	case slices.Contains(m.modes, mode.ValueString()):
+		resp.PlanValue = types.BoolValue(m.value)
+	default:
+		resp.PlanValue = types.BoolNull()
+	}
 }

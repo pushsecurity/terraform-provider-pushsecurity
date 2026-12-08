@@ -18,7 +18,7 @@ import (
 )
 
 // controlResource implements every rule-based control configuration resource.
-// One instance per Spec; the behaviour is identical across all sixteen.
+// One instance per Spec; the behaviour is identical across all seventeen.
 type controlResource struct {
 	spec     controlspec.Spec
 	client   *pushapi.Client
@@ -288,6 +288,16 @@ func (r *controlResource) addAPIError(diags *diag.Diagnostics, op string, err er
 		diags.AddWarning("Validation happened at apply time",
 			"The Push API has no dry-run endpoint, so some rules can only be checked by "+
 				"attempting the write. The configuration was rejected and nothing was changed.")
+		return
+	}
+
+	if r.spec.AddOn != "" && pushapi.Refused(err) == pushapi.NoSuchEndpoint {
+		diags.AddError("Push API does not serve this control to the tenant",
+			fmt.Sprintf("Could not %s the %s configuration: %v\n\nThe API hides this control "+
+				"from a tenant without the %s add-on, and answers as it does for a path it does "+
+				"not serve. Check that the tenant has the add-on. If it does, check "+
+				"PUSH_BASE_URL, and that this version of the provider is one the API supports.",
+				op, r.spec.APIName, err, r.spec.AddOn))
 		return
 	}
 

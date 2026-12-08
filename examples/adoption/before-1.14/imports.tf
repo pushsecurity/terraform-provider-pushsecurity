@@ -42,6 +42,14 @@ import {
   id       = "default"
 }
 
+# Only for a tenant with the domain categorization add-on. Without it the API
+# hides the control, and this block would fail the plan.
+# import {
+#   to       = pushsecurity_domain_category_blocking.this
+#   provider = pushsecurity
+#   id       = "default"
+# }
+
 import {
   to       = pushsecurity_file_download_blocking.this
   provider = pushsecurity

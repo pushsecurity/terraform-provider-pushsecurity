@@ -90,6 +90,43 @@ func checkSizes(s Spec, rules int, globals map[string]any) []StoredViolation {
 					g.Name, len(items), g.MaxItems),
 			})
 		}
+		out = append(out, checkGlobalStrings(g, items)...)
+	}
+	return out
+}
+
+// checkGlobalStrings checks the entries of a control-wide list of strings
+// the way the schema does. The API renders what it stored without checking it
+// again, so a list stored before a rule was tightened can break it.
+func checkGlobalStrings(g Global, items []any) []StoredViolation {
+	if g.Type != GlobalStringList {
+		return nil
+	}
+	var out []StoredViolation
+	var vals []string
+	for _, it := range items {
+		v, ok := it.(string)
+		if !ok {
+			continue
+		}
+		vals = append(vals, v)
+		if p := g.CheckValue(v); p != nil {
+			out = append(out, StoredViolation{
+				RuleIndex: -1,
+				Value:     v,
+				Summary:   fmt.Sprintf("globals.%s: %s", g.Name, p.Summary),
+				Warning:   p.Warning,
+			})
+		}
+	}
+	if g.UniqueIgnoringCase {
+		for _, d := range DuplicatesIgnoringCase(vals) {
+			out = append(out, StoredViolation{
+				RuleIndex: -1,
+				Summary: fmt.Sprintf("globals.%s holds entries that differ only in case: %s",
+					g.Name, Backticked(d)),
+			})
+		}
 	}
 	return out
 }
@@ -116,6 +153,11 @@ func checkRules(s Spec, rules []pushapi.Rule) []StoredViolation {
 				Summary: fmt.Sprintf("Name is %d characters, more than the %d the API accepts",
 					n, MaxRuleNameLength),
 			})
+		}
+		for _, f := range s.Fields {
+			if f.Type == TypeStringSet {
+				out = append(out, checkStoredSet(f, i, r)...)
+			}
 		}
 		// What the API stored for these fields is what it escaped on write,
 		// so this is where a title holding `&amp;` turns up.
@@ -193,6 +235,41 @@ func checkRules(s Spec, rules []pushapi.Rule) []StoredViolation {
 					Warning:   p.Warning,
 				})
 			}
+		}
+	}
+	return out
+}
+
+// checkStoredSet checks the values of a set-valued rule field the way the
+// schema does.
+func checkStoredSet(f Field, i int, r pushapi.Rule) []StoredViolation {
+	items, _ := r.Fields[f.APIName].([]any)
+	var out []StoredViolation
+	if f.MaxItems > 0 && len(items) > f.MaxItems {
+		out = append(out, StoredViolation{
+			RuleIndex: i,
+			RuleName:  r.Name,
+			Mode:      r.Mode,
+			Field:     f.Name,
+			Summary: fmt.Sprintf("%d values, more than the %d the API accepts",
+				len(items), f.MaxItems),
+		})
+	}
+	for _, it := range items {
+		v, ok := it.(string)
+		if !ok {
+			continue
+		}
+		if p := f.CheckValue(v); p != nil {
+			out = append(out, StoredViolation{
+				RuleIndex: i,
+				RuleName:  r.Name,
+				Mode:      r.Mode,
+				Field:     f.Name,
+				Value:     v,
+				Summary:   p.Summary,
+				Warning:   p.Warning,
+			})
 		}
 	}
 	return out

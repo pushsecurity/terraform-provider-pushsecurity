@@ -2,6 +2,7 @@ package controlspec
 
 import (
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -262,6 +263,14 @@ func TestCriterionValueKinds(t *testing.T) {
 		ClipboardBlocking.TypeName:           {"url_patterns": GlobURLs},
 		AppBannerURLPattern.TypeName:         {"url_patterns": GlobURLs},
 		AccountConditionEnforcement.TypeName: {"login_domains": DomainValues},
+		DomainCategoryBlocking.TypeName:      {"domain_categories": DomainCategoryIDs},
+	}
+	// Set-valued rule fields and control-wide lists, by control and name.
+	wantFields := map[string]map[string]ValueKind{
+		DomainCategoryBlocking.TypeName: {"ignored_domains": DomainPatterns},
+	}
+	wantGlobals := map[string]map[string]ValueKind{
+		DomainCategoryBlocking.TypeName: {"ignored_domains": DomainPatterns},
 	}
 
 	for _, s := range All {
@@ -270,5 +279,80 @@ func TestCriterionValueKinds(t *testing.T) {
 				t.Errorf("%s.%s has value kind %d, want %d", s.TypeName, c.Name, got, wantKind)
 			}
 		}
+		for _, f := range s.Fields {
+			if got, wantKind := f.Values, wantFields[s.TypeName][f.Name]; got != wantKind {
+				t.Errorf("%s field %s has value kind %d, want %d", s.TypeName, f.Name, got, wantKind)
+			}
+		}
+		for _, g := range s.Globals {
+			if got, wantKind := g.Values, wantGlobals[s.TypeName][g.Name]; got != wantKind {
+				t.Errorf("%s global %s has value kind %d, want %d", s.TypeName, g.Name, got, wantKind)
+			}
+		}
+	}
+}
+
+// The API's own pattern, applied ignoring case: an optional leading `*.`,
+// then one or more labels of letters, digits and hyphens, each followed by a
+// dot, then a top-level label of two or more letters. At most 75 characters.
+func TestCheckValueDomainPatterns(t *testing.T) {
+	runValueCases(t, DomainPatterns, []valueCase{
+		{in: "example.com"},
+		{in: "*.example.com"},
+		{in: "Example.COM"},
+		{in: "a-b.example.co.uk"},
+		{in: "-leading.example.com"},
+		{in: strings.Repeat("a", 63) + ".example.com"},
+		{in: strings.Repeat("a", 60) + "." + strings.Repeat("b", 10) + ".com"},
+		{in: strings.Repeat("a", 60) + "." + strings.Repeat("b", 11) + ".com", want: "at most 75"},
+		{in: strings.Repeat("a", 64) + ".com", want: "`*.example.com`"},
+		{in: "localhost", want: "`example.com`"},
+		{in: "example.c", want: "`example.com`"},
+		{in: "example.123", want: "`example.com`"},
+		{in: "*example.com", want: "whole leading label"},
+		{in: "foo.*.example.com", want: "whole leading label"},
+		{in: "*", want: "whole leading label"},
+		{in: "https://example.com", want: "`example.com`"},
+		{in: "example.com/path", want: "`example.com`"},
+		{in: "under_score.example.com", want: "`example.com`"},
+		{in: "bücher.example", want: "`example.com`"},
+		{in: "example.com.", want: "`example.com`"},
+		{in: " example.com", want: "`example.com`"},
+	})
+}
+
+// The API accepts a category identifier only as a canonical decimal number,
+// and any such number, whether or not a category has it.
+func TestCheckValueDomainCategoryIDs(t *testing.T) {
+	runValueCases(t, DomainCategoryIDs, []valueCase{
+		{in: "0"},
+		{in: "24"},
+		{in: "88"},
+		{in: "89", want: "run from 0 to 88", warn: true},
+		{in: "99999999999999999999999", want: "run from 0 to 88", warn: true},
+		{in: "", want: "such as `24`"},
+		{in: "024", want: "leading zeros"},
+		{in: "00", want: "leading zeros"},
+		{in: "-1", want: "no sign"},
+		{in: "+1", want: "no sign"},
+		{in: " 24", want: "spaces"},
+		{in: "2.4", want: "such as `24`"},
+		{in: "٢٤", want: "such as `24`"},
+		{in: "gambling", want: "such as `24`"},
+	})
+}
+
+func TestDuplicatesIgnoringCase(t *testing.T) {
+	got := DuplicatesIgnoringCase([]string{"b.example.com", "Example.com", "a.example.com",
+		"example.COM", "B.example.com", "example.com"})
+	want := [][]string{
+		{"B.example.com", "b.example.com"},
+		{"Example.com", "example.COM", "example.com"},
+	}
+	if !slices.EqualFunc(got, want, slices.Equal) {
+		t.Errorf("DuplicatesIgnoringCase = %q, want %q", got, want)
+	}
+	if got := DuplicatesIgnoringCase([]string{"a.example.com", "b.example.com"}); got != nil {
+		t.Errorf("DuplicatesIgnoringCase of distinct values = %q, want nil", got)
 	}
 }

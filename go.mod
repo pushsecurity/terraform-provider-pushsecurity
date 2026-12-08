@@ -1,6 +1,6 @@
 module github.com/pushsecurity/terraform-provider-pushsecurity
 
-go 1.26.10
+go 1.26.11
 
 require (
 	github.com/hashicorp/terraform-plugin-framework v1.19.0

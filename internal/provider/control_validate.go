@@ -121,27 +121,33 @@ func valueIsSet(v attr.Value) bool {
 	return true
 }
 
-// criterionValueValidator checks one value of a criterion's matches against
-// what will happen to it: the API rejects it at apply, rewrites it so the
-// read-back differs, or stores it and it never matches. The rules live in
-// controlspec, beside the cross-field ones; see Criterion.CheckValue.
-type criterionValueValidator struct {
-	criterion controlspec.Criterion
+// valueValidator checks one value of a criterion's matches, of a set-valued
+// rule field or of a control-wide list against what will happen to it: the
+// API rejects it at apply, rewrites it so the read-back differs, or stores it
+// and it never matches. The rules live in controlspec, beside the cross-field
+// ones; see Criterion.CheckValue.
+type valueValidator struct {
+	of valueChecker
 }
 
-func (criterionValueValidator) Description(context.Context) string {
+// valueChecker is a controlspec.Criterion, Field or Global.
+type valueChecker interface {
+	CheckValue(string) *controlspec.ValueProblem
+}
+
+func (valueValidator) Description(context.Context) string {
 	return "must be a value the Push API stores as written and that can match"
 }
 
-func (v criterionValueValidator) MarkdownDescription(ctx context.Context) string {
+func (v valueValidator) MarkdownDescription(ctx context.Context) string {
 	return v.Description(ctx)
 }
 
-func (v criterionValueValidator) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
+func (v valueValidator) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
 	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
 		return
 	}
-	p := v.criterion.CheckValue(req.ConfigValue.ValueString())
+	p := v.of.CheckValue(req.ConfigValue.ValueString())
 	switch {
 	case p == nil:
 	case p.Warning:
@@ -329,4 +335,35 @@ func hasField(g controlspec.Global, name string) bool {
 		}
 	}
 	return false
+}
+
+// uniqueIgnoringCaseValidator rejects a set holding two strings that differ
+// only in case, which the API refuses for some control-wide lists. The set
+// itself only removes exact duplicates.
+type uniqueIgnoringCaseValidator struct{}
+
+func (uniqueIgnoringCaseValidator) Description(context.Context) string {
+	return "no two entries may differ only in case"
+}
+
+func (v uniqueIgnoringCaseValidator) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+func (uniqueIgnoringCaseValidator) ValidateSet(_ context.Context, req validator.SetRequest, resp *validator.SetResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	var vals []string
+	for _, e := range req.ConfigValue.Elements() {
+		if sv, ok := e.(types.String); ok && !sv.IsNull() && !sv.IsUnknown() {
+			vals = append(vals, sv.ValueString())
+		}
+	}
+	for _, d := range controlspec.DuplicatesIgnoringCase(vals) {
+		resp.Diagnostics.AddAttributeError(req.Path, "Entries differ only in case",
+			fmt.Sprintf("The Push API treats entries that differ only in case as the same, and "+
+				"refuses a list holding more than one of them. Keep one of %s.",
+				controlspec.Backticked(d)))
+	}
 }

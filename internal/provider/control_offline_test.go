@@ -199,7 +199,7 @@ func TestAllControls_parallelOffline(t *testing.T) {
 	offlineTenant(t)
 	log := logRequests(t)
 	t.Cleanup(func() { checkNotRateLimited(t, log) })
-	resource.UnitTest(t, parallelTestCase())
+	resource.UnitTest(t, parallelTestCase(controlspec.All))
 }
 
 // TestControlResource_changedOutsideTerraform is

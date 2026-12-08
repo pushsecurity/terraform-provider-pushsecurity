@@ -10,7 +10,7 @@ import (
 // constraint names a field and modes that actually exist, that names do not
 // collide, and that the API and Terraform naming conventions hold.
 //
-// The specs are sixteen blocks of hand-transcribed data, so the realistic
+// The specs are seventeen blocks of hand-transcribed data, so the realistic
 // failure is a typo that disables a validator without any error rather than
 // one that fails to compile.
 func TestSpecsAreInternallyConsistent(t *testing.T) {
@@ -66,6 +66,10 @@ func TestSpecsAreInternallyConsistent(t *testing.T) {
 				if f.Required && f.Computed {
 					t.Errorf("field %q cannot be both Required and Computed", f.Name)
 				}
+				if f.Type != TypeStringSet && (f.MaxItems != 0 || f.Values != PlainValues) {
+					t.Errorf("field %q sets MaxItems or Values, which only a string set has", f.Name)
+				}
+				checkServerDefaultModes(t, s, f)
 			}
 
 			criteria := map[string]Criterion{}
@@ -138,6 +142,10 @@ func TestSpecsAreInternallyConsistent(t *testing.T) {
 				if g.Type == GlobalObjectList && len(g.Attributes) == 0 {
 					t.Errorf("global %q is an object list with no attributes", g.Name)
 				}
+				if g.Type != GlobalStringList && (g.Values != PlainValues || g.UniqueIgnoringCase) {
+					t.Errorf("global %q sets Values or UniqueIgnoringCase, which only a list of "+
+						"strings has", g.Name)
+				}
 				for _, a := range g.Attributes {
 					if a.Name != snake(a.APIName) {
 						t.Errorf("global %q attribute %q: should be %q",
@@ -185,7 +193,8 @@ func checkConstraintRefs(t *testing.T, i int, c Constraint, s Spec, fields map[s
 			t.Errorf("constraint %d: ForbiddenTrueForModes needs a boolean, but %q is not one",
 				i, c.Field)
 		}
-	case RequiredWhenFieldTrue, ForbiddenWhenFieldFalse, DiscardedWhenFieldFalse:
+	case RequiredWhenFieldTrue, ForbiddenWhenFieldFalse, ForbiddenUnlessFieldTrue,
+		DiscardedWhenFieldFalse:
 		other, ok := fields[c.Other]
 		if !ok {
 			t.Errorf("constraint %d references unknown field %q in Other", i, c.Other)
@@ -198,6 +207,37 @@ func checkConstraintRefs(t *testing.T, i int, c Constraint, s Spec, fields map[s
 	case RequiredWhenCriterionSet, RequiredWhenCriterionAbsent:
 		if _, ok := criteria[c.Other]; !ok {
 			t.Errorf("constraint %d references unknown criterion %q in Other", i, c.Other)
+		}
+	}
+}
+
+// checkServerDefaultModes checks a default that holds only in some modes: it
+// must be a boolean's, its modes must exist, and every other mode must forbid
+// the field, since the schema plans it as null there and the API refuses it.
+func checkServerDefaultModes(t *testing.T, s Spec, f Field) {
+	t.Helper()
+	if len(f.ServerDefaultModes) == 0 {
+		return
+	}
+	if _, ok := f.ServerDefault.(bool); !ok {
+		t.Errorf("field %q has ServerDefaultModes without a bool ServerDefault", f.Name)
+	}
+	for _, m := range f.ServerDefaultModes {
+		if !slices.Contains(s.Modes, m) {
+			t.Errorf("field %q: ServerDefaultModes names mode %q, which this control does not have",
+				f.Name, m)
+		}
+	}
+	for _, m := range s.Modes {
+		if slices.Contains(f.ServerDefaultModes, m) {
+			continue
+		}
+		forbidden := slices.ContainsFunc(s.Constraints, func(c Constraint) bool {
+			return c.Kind == ForbiddenForModes && c.Field == f.Name && slices.Contains(c.Modes, m)
+		})
+		if !forbidden {
+			t.Errorf("field %q has no default for mode %s, so a ForbiddenForModes constraint "+
+				"must refuse it there", f.Name, m)
 		}
 	}
 }
@@ -259,13 +299,14 @@ func TestNoDuplicateResourceNames(t *testing.T) {
 
 // TestAllCoversEveryEndpoint pins the count, so that adding an endpoint without
 // a spec — or a spec without an endpoint — fails here rather than going
-// unnoticed. Sixteen endpoints share the configuration shape: fourteen controls
-// and two telemetry configurations. blockedUrls and customDetections have
-// different shapes and their own resources; stolenCredentials is deliberately
-// not implemented.
+// unnoticed. Seventeen endpoints share the configuration shape and have a spec:
+// fifteen controls and two telemetry configurations. blockedUrls and
+// customDetections have different shapes and their own resources;
+// stolenCredentials is deliberately not implemented, and neither yet is
+// proofpointMaliciousUrlBlocking, which needs a Proofpoint integration first.
 func TestAllCoversEveryEndpoint(t *testing.T) {
-	if len(All) != 16 {
-		t.Errorf("All has %d specs, want 16", len(All))
+	if len(All) != 17 {
+		t.Errorf("All has %d specs, want 17", len(All))
 	}
 	var controls, telemetry int
 	for _, s := range All {
@@ -276,8 +317,8 @@ func TestAllCoversEveryEndpoint(t *testing.T) {
 			controls++
 		}
 	}
-	if controls != 14 {
-		t.Errorf("%d control specs, want 14", controls)
+	if controls != 15 {
+		t.Errorf("%d control specs, want 15", controls)
 	}
 	if telemetry != 2 {
 		t.Errorf("%d telemetry specs, want 2", telemetry)
@@ -319,11 +360,16 @@ func TestSizeLimitsMatchTheAPI(t *testing.T) {
 		"regexPatterns":           250,
 		"browserExtensions":       300,
 		"browserExtensionProfile": 1,
+		"domainCategories":        100,
 	}
 	globals := map[string]int{
 		"ignoredHosts":          100,
 		"excludedExtensions":    100,
 		"customContentPatterns": 250,
+		"ignoredDomains":        3000,
+	}
+	fieldItems := map[string]int{
+		"ignoredDomains": 100,
 	}
 	for _, s := range append(All, CustomDetectionRules) {
 		for _, c := range s.Criteria {
@@ -342,6 +388,11 @@ func TestSizeLimitsMatchTheAPI(t *testing.T) {
 		for _, g := range s.Globals {
 			if want := globals[g.APIName]; g.MaxItems != want {
 				t.Errorf("%s global %s: MaxItems = %d, want %d", s.TypeName, g.Name, g.MaxItems, want)
+			}
+		}
+		for _, f := range s.Fields {
+			if want := fieldItems[f.APIName]; f.Type == TypeStringSet && f.MaxItems != want {
+				t.Errorf("%s field %s: MaxItems = %d, want %d", s.TypeName, f.Name, f.MaxItems, want)
 			}
 		}
 	}

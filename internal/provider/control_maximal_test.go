@@ -41,6 +41,7 @@ func TestAccAllControls_maximal(t *testing.T) {
 	for _, spec := range controlspec.All {
 		t.Run(spec.TypeName, func(t *testing.T) {
 			t.Parallel()
+			skipWithoutAddOn(t, spec)
 			rule := mustMaximalConfig(t, spec, employees)
 			tc := maximalTestCase(spec, rule)
 			tc.PreCheck = func() { testAccPreCheck(t) }
@@ -175,8 +176,8 @@ func maximalConfig(s controlspec.Spec, employees []pushapi.Employee) (maximalRul
 		case set:
 			rule = append(rule, fmt.Sprintf("%s = %s", f.Name, hclValue(v)))
 			stored[f.APIName] = v
-		case f.ServerDefault != nil:
-			stored[f.APIName] = f.ServerDefault
+		case f.DefaultFor(best.mode) != nil:
+			stored[f.APIName] = f.DefaultFor(best.mode)
 		}
 	}
 
@@ -319,6 +320,12 @@ func maximalFieldValue(f controlspec.Field) any {
 			vals = append(vals, f.Enum[i])
 		}
 		return vals
+	case controlspec.TypeStringSet:
+		vals := make([]any, 0, len(maximalSetValues[f.Name]))
+		for _, v := range maximalSetValues[f.Name] {
+			vals = append(vals, v)
+		}
+		return vals
 	default:
 		v := "Terraform acceptance: " + f.Name
 		if f.MaxLength > 0 && len(v) > f.MaxLength {
@@ -326,6 +333,13 @@ func maximalFieldValue(f controlspec.Field) any {
 		}
 		return v
 	}
+}
+
+// maximalSetValues are the values for each set-valued rule field, by its
+// Terraform name, in an order a sort changes. They pass the field's own
+// checks.
+var maximalSetValues = map[string][]string{
+	"ignored_domains": {"tfacc-b.example.com", "*.tfacc-a.example.com"},
 }
 
 // maximalSingleValue picks a value for a single-valued criterion: one that
@@ -459,6 +473,7 @@ var maximalCriterionValues = map[string][]string{
 	"browser_extension_permissions":     {"tabs", "cookies"},
 	"browser_extension_deployment_type": {"SIDELOAD", "DEVELOPMENT"},
 	"browser_extension_severities":      {"HIGH", "LOW"},
+	"domain_categories":                 {"87", "24"},
 }
 
 // maximalGlobals sets every global a control has, with several entries each.
@@ -533,6 +548,8 @@ var (
 	// One host of each form the API documents, in an order a sort changes.
 	maximalGlobalStrings = map[string][]string{
 		"ignored_hosts": {"tfacc-b.example.com", "10.0.1.1", "*.tfacc-a.example.com", "tfacchost"},
+		// An exact domain and a wildcard, as the API documents.
+		"ignored_domains": {"tfacc-b.example.com", "*.tfacc-a.example.com", "tfacc-c.example.org"},
 	}
 	maximalGlobalObjects = map[string][]map[string]string{
 		"excluded_extensions": {

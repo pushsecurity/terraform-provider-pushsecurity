@@ -434,3 +434,60 @@ func TestCheckSizes(t *testing.T) {
 		t.Errorf("at the limits: got %+v, want nothing", got)
 	}
 }
+
+// TestCheckStoredDomainCategoryBlocking covers what the API renders without
+// checking it again: a rule's ignored domains and the control-wide list. Each
+// is checked as the schema checks it, so the first plan of an adopted tenant
+// says nothing these did not.
+func TestCheckStoredDomainCategoryBlocking(t *testing.T) {
+	tooMany := make([]any, 101)
+	for i := range tooMany {
+		tooMany[i] = fmt.Sprintf("d%d.example.com", i)
+	}
+	rules := []pushapi.Rule{
+		{
+			Name: "fine", Mode: "MONITOR",
+			Fields: map[string]any{"createDetections": false, "ignoredDomains": []any{"*.example.com"}},
+			Criteria: map[string]pushapi.Condition{
+				"domainCategories": {Matches: []string{"24", "87"}},
+			},
+		},
+		{
+			Name: "bad domain", Mode: "MONITOR",
+			Fields: map[string]any{"createDetections": false, "ignoredDomains": []any{"example"}},
+			Criteria: map[string]pushapi.Condition{
+				"domainCategories": {Matches: []string{"024", "120"}},
+			},
+		},
+		{
+			Name: "too many", Mode: "MONITOR",
+			Fields:   map[string]any{"createDetections": false, "ignoredDomains": tooMany},
+			Criteria: map[string]pushapi.Condition{"domainCategories": {Matches: []string{"24"}}},
+		},
+		{
+			Name: "empty list", Mode: "OFF",
+			Fields:   map[string]any{"ignoredDomains": []any{}},
+			Criteria: map[string]pushapi.Condition{"domainCategories": {Matches: []string{"24"}}},
+		},
+	}
+	globals := map[string]any{
+		"ignoredDomains": []any{"a.example.com", "A.example.com", "not a domain"},
+	}
+
+	var got []string
+	for _, v := range CheckStored(DomainCategoryBlocking, rules, globals) {
+		got = append(got, fmt.Sprintf("%d %s %s %q %s warning=%t",
+			v.RuleIndex, v.Field, v.Criterion, v.Value, v.Summary, v.Warning))
+	}
+	want := []string{
+		`-1   "not a domain" globals.ignored_domains: Not a domain pattern the Push API accepts warning=false`,
+		"-1   \"\" globals.ignored_domains holds entries that differ only in case: `A.example.com` or `a.example.com` warning=false",
+		`1 ignored_domains  "example" Not a domain pattern the Push API accepts warning=false`,
+		`1  domain_categories "024" Not a domain category identifier warning=false`,
+		`1  domain_categories "120" Not a domain category this provider knows warning=true`,
+		`2 ignored_domains  "" 101 values, more than the 100 the API accepts warning=false`,
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("CheckStored =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}

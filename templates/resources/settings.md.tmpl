@@ -2,7 +2,7 @@
 page_title: "pushsecurity_settings Resource - pushsecurity"
 subcategory: ""
 description: |-
-  Manages the tenant's settings: the domains Push monitors as belonging to your organisation, and whether it monitors every domain.
+  Manages the tenant's settings: the domains Push monitors as belonging to your organisation, whether it monitors every domain, and how Push banners and block pages look.
 ---
 
 # pushsecurity_settings (Resource)
@@ -37,6 +37,18 @@ A first apply without an import replaces whatever list the tenant holds, and
 its plan shows only your list. The provider reads the tenant during that plan
 and warns about every domain the apply would remove, but importing first makes
 the plan show the change itself.
+
+## Branding
+
+`branding` follows the same rule setting by setting: a color, the alignment or
+the theme left out of the block is read from the tenant and left to the
+console. The help link is the exception. The API takes its three settings
+together, so when one of them changes the provider sends all three, filling in
+any you left out with what the tenant holds.
+
+A help link URL must be written the way the API stores it, with a lower-case
+host and a path of at least `/`. The plan says what to write instead. The logo
+is uploaded in the console, and `logo_id` only reports it.
 
 {{ .SchemaMarkdown | trimspace }}
 

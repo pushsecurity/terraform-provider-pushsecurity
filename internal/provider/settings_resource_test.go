@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"reflect"
 	"regexp"
@@ -427,7 +428,32 @@ resource "pushsecurity_settings" "this" {
 
 // newTenantSettings is what a new tenant starts with.
 func newTenantSettings() map[string]any {
-	return map[string]any{"monitoredDomains": []any{}, "monitorAllDomains": true}
+	return map[string]any{
+		"monitoredDomains":  []any{},
+		"monitorAllDomains": true,
+		"branding":          defaultBranding(),
+	}
+}
+
+// The Push default branding, which a tenant's branding reads as until it is
+// changed, and which a setting sent as null goes back to.
+const (
+	defaultHelpLinkText = "Why am I seeing this?"
+	defaultHelpLinkURL  = "https://pushsecurity.com/help/audience/employees/docs/what-is-push/"
+)
+
+func defaultBranding() map[string]any {
+	return map[string]any{
+		"logoId":         nil,
+		"borderColor":    "#EE4323",
+		"buttonColor":    "#FF9D29",
+		"linkColor":      "#02B0E6",
+		"helpLinkHidden": false,
+		"helpLinkText":   defaultHelpLinkText,
+		"helpLinkUrl":    defaultHelpLinkURL,
+		"alignment":      "CENTRE",
+		"theme":          "DARK",
+	}
 }
 
 func (s *tenantStub) serveSettings(w http.ResponseWriter, r *http.Request) {
@@ -444,14 +470,23 @@ func (s *tenantStub) serveSettings(w http.ResponseWriter, r *http.Request) {
 
 		errs := map[string]any{}
 		for k := range body {
-			if k != "monitoredDomains" && k != "monitorAllDomains" {
+			if k != "monitoredDomains" && k != "monitorAllDomains" && k != "branding" {
 				errs[k] = []string{"Unknown field."}
 			}
 		}
 		rawDomains, hasDomains := body["monitoredDomains"]
 		rawAll, hasAll := body["monitorAllDomains"]
-		if !hasDomains && !hasAll {
-			errs["_schema"] = []string{`At least one of "monitoredDomains" or "monitorAllDomains" must be provided.`}
+		rawBranding, hasBranding := body["branding"]
+		if !hasDomains && !hasAll && !hasBranding {
+			errs["_schema"] = []string{`At least one of "monitoredDomains", "monitorAllDomains" or "branding" must be provided.`}
+		}
+		var branding map[string]any
+		if hasBranding {
+			var brandingErrs map[string]any
+			branding, brandingErrs = s.patchBranding(rawBranding)
+			if len(brandingErrs) > 0 {
+				errs["branding"] = brandingErrs
+			}
 		}
 		var domains []string
 		if hasDomains {
@@ -498,6 +533,9 @@ func (s *tenantStub) serveSettings(w http.ResponseWriter, r *http.Request) {
 		if hasAll {
 			s.settings["monitorAllDomains"] = rawAll
 		}
+		if hasBranding {
+			s.settings["branding"] = branding
+		}
 		writeJSON(w, http.StatusOK, s.settings)
 
 	default:
@@ -514,7 +552,156 @@ func (s *tenantStub) seedSettings(domains []string, monitorAll bool) {
 	for i, d := range domains {
 		stored[i] = d
 	}
-	s.settings = map[string]any{"monitoredDomains": stored, "monitorAllDomains": monitorAll}
+	s.settings["monitoredDomains"] = stored
+	s.settings["monitorAllDomains"] = monitorAll
+}
+
+// seedBranding changes branding settings straight in the tenant, as the
+// console would. A nil value is the Push default.
+func (s *tenantStub) seedBranding(changes map[string]any) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b := s.brandingLocked()
+	for k, v := range changes {
+		if v == nil {
+			v = defaultBranding()[k]
+		}
+		b[k] = v
+	}
+	s.settings["branding"] = formatBranding(b)
+}
+
+// branding returns a copy of the tenant's branding.
+func (s *tenantStub) branding() map[string]any {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.brandingLocked()
+}
+
+func (s *tenantStub) brandingLocked() map[string]any {
+	out := map[string]any{}
+	for k, v := range s.settings["branding"].(map[string]any) {
+		out[k] = v
+	}
+	return out
+}
+
+// patchBranding applies a PATCH's branding to a copy of the tenant's, the
+// way the API does: only the settings sent change, null resets one to the
+// Push default, the help link's three settings go together, text is trimmed
+// and a URL is stored in a standard form. It returns the field errors the
+// API would answer with instead, if any.
+func (s *tenantStub) patchBranding(raw any) (map[string]any, map[string]any) {
+	sent, ok := raw.(map[string]any)
+	if !ok {
+		return nil, map[string]any{"_schema": []string{"Invalid input type."}}
+	}
+	errs := map[string]any{}
+	fail := func(k, msg string) { errs[k] = []string{msg} }
+	if len(sent) == 0 {
+		fail("_schema", "At least one branding property must be provided.")
+	}
+	helpLink := []string{"helpLinkHidden", "helpLinkText", "helpLinkUrl"}
+	sentHelp := 0
+	for _, k := range helpLink {
+		if _, ok := sent[k]; ok {
+			sentHelp++
+		}
+	}
+	if sentHelp > 0 && sentHelp < len(helpLink) {
+		for _, k := range helpLink {
+			if _, ok := sent[k]; !ok {
+				fail(k, "Must be provided with helpLinkHidden, helpLinkText and helpLinkUrl.")
+			}
+		}
+	}
+	if hidden, _ := sent["helpLinkHidden"].(bool); hidden {
+		for _, k := range []string{"helpLinkText", "helpLinkUrl"} {
+			if sent[k] != nil {
+				fail(k, "Must be null when the help link is hidden.")
+			}
+		}
+	}
+
+	b := s.brandingLocked()
+	for k, v := range sent {
+		if _, known := defaultBranding()[k]; !known || k == "logoId" {
+			fail(k, "Unknown field.")
+			continue
+		}
+		if v == nil {
+			b[k] = defaultBranding()[k]
+			continue
+		}
+		if k == "helpLinkHidden" {
+			if _, ok := v.(bool); !ok {
+				fail(k, "Not a valid boolean.")
+			}
+			b[k] = v
+			continue
+		}
+		str, ok := v.(string)
+		if !ok {
+			fail(k, "Not a valid string.")
+			continue
+		}
+		if strings.TrimSpace(str) == "" {
+			fail(k, "Must not be blank. Use null to reset to the Push default.")
+			continue
+		}
+		str = strings.TrimSpace(str)
+		switch k {
+		case "borderColor", "buttonColor", "linkColor":
+			if !regexp.MustCompile(`^#[0-9a-fA-F]{6}$`).MatchString(str) {
+				fail(k, "String should match pattern '^#[0-9a-fA-F]{6}$'")
+			}
+		case "alignment":
+			if str != "LEFT" && str != "CENTRE" {
+				fail(k, "Input should be 'LEFT' or 'CENTRE'")
+			}
+		case "theme":
+			if str != "LIGHT" && str != "DARK" {
+				fail(k, "Input should be 'LIGHT' or 'DARK'")
+			}
+		case "helpLinkText":
+			if len([]rune(str)) > 75 {
+				fail(k, "String should have at most 75 characters")
+			}
+		case "helpLinkUrl":
+			u, err := url.Parse(str)
+			if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil {
+				fail(k, "URL scheme should be 'https'")
+				continue
+			}
+			// The standard form: a lower-case host, and a path of at least /.
+			u.Host = strings.ToLower(u.Host)
+			if u.Path == "" {
+				u.Path = "/"
+			}
+			str = u.String()
+		}
+		b[k] = str
+	}
+	if len(errs) > 0 {
+		return nil, errs
+	}
+	return formatBranding(b), nil
+}
+
+// formatBranding is branding as the API serves it: a hidden help link has no
+// text or URL, and a shown one with none shows the defaults.
+func formatBranding(b map[string]any) map[string]any {
+	if hidden, _ := b["helpLinkHidden"].(bool); hidden {
+		b["helpLinkText"], b["helpLinkUrl"] = nil, nil
+		return b
+	}
+	if b["helpLinkText"] == nil {
+		b["helpLinkText"] = defaultHelpLinkText
+	}
+	if b["helpLinkUrl"] == nil {
+		b["helpLinkUrl"] = defaultHelpLinkURL
+	}
+	return b
 }
 
 // refuseNextSettingsUpdate makes the next PATCH that would be accepted fail

@@ -59,7 +59,7 @@ func identityRoundTrip(t *testing.T, live bool, addr, config string, identity ma
 }
 
 // TestIdentity_control: every control configuration is the same singleton, so
-// one control stands for all sixteen.
+// one control stands for all seventeen.
 func TestIdentity_control(t *testing.T) {
 	offlineTenant(t)
 	identityRoundTrip(t, false, testResource, `
