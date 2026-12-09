@@ -19,6 +19,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
+	"golang.org/x/time/rate"
 
 	"github.com/pushsecurity/terraform-provider-pushsecurity/internal/provider/controlspec"
 	"github.com/pushsecurity/terraform-provider-pushsecurity/internal/pushapi"
@@ -39,6 +40,13 @@ import (
 //     that is not shaped like a Push API key is rejected with a 401, and a
 //     well-formed key the tenant does not hold is refused with a 403 naming
 //     AccessDeniedException.
+//   - A request with the tenant's key, whoever sends it, is throttled as the
+//     API's usage plan throttles a key: 10 requests a second in bursts of up
+//     to 20, and 429 Too Many Requests for any request over that.
+//     offlineTenant fails a test whose requests its stub throttled, so every
+//     offline test checks that the client's pace, and tenantPace for the
+//     test's own requests, keep inside the plan. TestAccAllControls_parallel
+//     is the live check.
 //   - A control configuration is one document per control, replaced whole by
 //     PUT. Rules keep the order they were sent in. A rule sent without an
 //     identifier is assigned one; a rule sent with one keeps it.
@@ -102,6 +110,9 @@ type tenantStub struct {
 
 	apiKey string // when set, the only key the tenant accepts
 
+	throttle  *rate.Limiter // the usage plan's throttle on the key
+	throttled []string      // requests it refused, and who sent each
+
 	specs    map[string]controlspec.Spec // by endpoint path
 	controls map[string]*controlDoc      // by endpoint path
 	nextRule int
@@ -140,8 +151,16 @@ type controlDoc struct {
 	Rules   []map[string]any `json:"rules"`
 }
 
+// The customer API's usage plan throttle on each API key, from
+// pushsecurity/stack-customer_apis.
+const (
+	usagePlanRate  = 10 // requests a second
+	usagePlanBurst = 20
+)
+
 func newTenantStub() *tenantStub {
 	s := &tenantStub{
+		throttle:   rate.NewLimiter(usagePlanRate, usagePlanBurst),
 		specs:      map[string]controlspec.Spec{},
 		controls:   map[string]*controlDoc{},
 		puts:       map[string]int{},
@@ -163,10 +182,23 @@ func offlineTenant(t *testing.T) *tenantStub {
 	stub := newTenantStub()
 	stub.apiKey = "offline-test-key"
 	srv := httptest.NewServer(stub.handler())
-	t.Cleanup(srv.Close)
+	t.Cleanup(func() {
+		srv.Close()
+		if refused := stub.throttledRequests(); len(refused) > 0 {
+			t.Errorf("the stub throttled %d requests, which the API would have answered "+
+				"with 429:\n  %s", len(refused), strings.Join(refused, "\n  "))
+		}
+	})
 	t.Setenv(envBaseURL, srv.URL)
 	t.Setenv(envAPIKey, stub.apiKey)
 	return stub
+}
+
+// throttledRequests lists the requests the usage plan's throttle refused.
+func (s *tenantStub) throttledRequests() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.throttled)
 }
 
 func (s *tenantStub) handler() http.Handler {
@@ -195,6 +227,15 @@ func (s *tenantStub) handler() http.Handler {
 			}
 			refuse(w, http.StatusUnauthorized, "UnauthorizedException",
 				map[string]string{"message": "Unauthorized"})
+			return
+		}
+		if !s.throttle.Allow() {
+			from := "tenantRequest"
+			if strings.HasPrefix(r.UserAgent(), "terraform-provider-pushsecurity") {
+				from = "a pushapi.Client"
+			}
+			s.throttled = append(s.throttled, fmt.Sprintf("%s %s, from %s", r.Method, r.URL.Path, from))
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{"message": "Too Many Requests"})
 			return
 		}
 		if t := s.takeTimeout(r); t != nil {

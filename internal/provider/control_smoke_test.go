@@ -78,10 +78,11 @@ func TestAccAllControls_smoke(t *testing.T) {
 //
 // The API serialises configuration writes per tenant and answers the ones
 // that collide with 409, which the client retries. What must not happen is a
-// 429: the client retries that too, so the apply would still pass, but a
-// burst of this size tripping the rate limit means a larger configuration
-// would spend its retry budget waiting. Every request the provider makes is
-// recorded to tell. Each control is empty again at the end.
+// 429. The client paces its requests to stay inside the usage plan's throttle
+// on the API key, so a 429 means the pace is wrong. The client retries a 429
+// too, so the apply would still pass, but a larger configuration would spend
+// its retry budget waiting. Every request the provider makes is recorded to
+// tell. Each control is empty again at the end.
 //
 // TestAllControls_parallelOffline runs it against tenantStub.
 func TestAccAllControls_parallel(t *testing.T) {

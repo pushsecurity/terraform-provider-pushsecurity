@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"golang.org/x/time/rate"
 )
 
 func testClient(t *testing.T, h http.Handler) *Client {
@@ -24,6 +26,9 @@ func testClient(t *testing.T, h http.Handler) *Client {
 	}
 	// httptest serves plain HTTP on 127.0.0.1, which New permits for localhost.
 	c.sleep = noWait
+	// The tests using it skip the pace as they skip the backoff: pacing_test.go
+	// covers it.
+	c.pace = rate.NewLimiter(rate.Inf, 0)
 	return c
 }
 

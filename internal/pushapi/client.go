@@ -10,6 +10,7 @@ package pushapi
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,7 +19,10 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
+
+	"golang.org/x/time/rate"
 )
 
 // DefaultBaseURL is the production API endpoint.
@@ -33,7 +37,39 @@ const (
 	// covering every control produces a burst of conflicting writes that have
 	// to queue behind each other.
 	defaultMaxRetries = 8
+
+	// requestRate and requestBurst pace every request sent with one API key to
+	// one base URL, retries included: up to requestBurst at once, then
+	// requestRate a second. The API's usage plan throttles each API key to 10
+	// requests a second with bursts of 20, and answers what goes over with
+	// 429. Terraform sends ten requests at a time by default, and a
+	// configuration covering the whole tenant went over in bursts once the API
+	// answered quickly enough.
+	//
+	// The budget belongs to the key, not to a Client, so every Client in the
+	// process with the same key and base URL shares one pace. Terraform
+	// configures the provider afresh for each plan and apply, and when each
+	// new Client started with a full burst of its own, the bursts of clients
+	// following each other closely, as they do in the provider's tests, added
+	// up to more than the plan allows.
+	//
+	// Half the plan's rate and a quarter of its burst leave room for whatever
+	// else uses the key: two senders keeping this pace at once still fit
+	// inside the plan.
+	requestRate  = 5
+	requestBurst = 5
 )
+
+// paces holds the pace for each API key and base URL in use in the process,
+// keyed by a hash so that the key itself is held no longer than its clients.
+var paces sync.Map // [sha256.Size]byte → *rate.Limiter
+
+// paceFor returns the pace every Client sending apiKey to baseURL shares.
+func paceFor(baseURL, apiKey string) *rate.Limiter {
+	id := sha256.Sum256([]byte(baseURL + "\x00" + apiKey))
+	p, _ := paces.LoadOrStore(id, rate.NewLimiter(requestRate, requestBurst))
+	return p.(*rate.Limiter)
+}
 
 // Client talks to the Push Security REST API v1.
 type Client struct {
@@ -45,6 +81,9 @@ type Client struct {
 	// sleep waits out the backoff between attempts. Tests replace it so that
 	// they can exercise retries without waiting through real delays.
 	sleep func(ctx context.Context, d time.Duration) error
+	// pace holds every request sent with the client's key to its base URL,
+	// by any Client in the process, to one budget. See requestRate.
+	pace *rate.Limiter
 }
 
 // Option customises a Client.
@@ -95,6 +134,7 @@ func New(baseURL, apiKey string, opts ...Option) (*Client, error) {
 		httpClient: &http.Client{Timeout: defaultTimeout},
 		maxRetries: defaultMaxRetries,
 		sleep:      wait,
+		pace:       paceFor(u.String(), apiKey),
 	}
 	for _, o := range opts {
 		o(c)
@@ -109,10 +149,10 @@ func (c *Client) BaseURL() string { return c.baseURL.String() }
 // do issues a request against path, encoding body as JSON when non-nil and
 // decoding the response into out when non-nil.
 //
-// Retryable failures are retried with exponential backoff, honouring
-// Retry-After when the server sends one. A POST, which is not idempotent, is
-// retried only on a response that says the server did not act on it (see
-// APIError.Retryable).
+// Every attempt waits its turn in the client's pace first. Retryable failures
+// are retried with exponential backoff, honouring Retry-After when the server
+// sends one. A POST, which is not idempotent, is retried only on a response
+// that says the server did not act on it (see APIError.Retryable).
 func (c *Client) do(ctx context.Context, method, path string, body, out any) error {
 	return c.send(ctx, method, path, body, out, method != http.MethodPost)
 }
@@ -131,7 +171,18 @@ func (c *Client) send(ctx context.Context, method, path string, body, out any, r
 		}
 	}
 
+	var retrying error // the failure this attempt retries, if it is a retry
 	for attempt := 0; ; attempt++ {
+		if werr := c.pace.Wait(ctx); werr != nil {
+			// Cancelled, or a deadline the wait would overrun: neither is
+			// worth retrying. A retry cut short reports the failure that
+			// caused it, as a backoff cut short does.
+			if retrying != nil {
+				return retrying
+			}
+			return fmt.Errorf("%s %s: %w", method, path, werr)
+		}
+
 		apiErr, retryAfter, err := c.attempt(ctx, method, path, payload, out)
 		switch {
 		case err == nil && apiErr == nil:
@@ -159,6 +210,7 @@ func (c *Client) send(ctx context.Context, method, path string, body, out any, r
 			err = apiErr
 		}
 
+		retrying = err
 		if werr := c.sleep(ctx, backoff(attempt, retryAfter)); werr != nil {
 			// Return the failure that caused the retry, not the cancellation,
 			// so the diagnostic explains what actually went wrong.

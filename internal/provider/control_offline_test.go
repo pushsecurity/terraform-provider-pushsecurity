@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -200,6 +201,51 @@ func TestAllControls_parallelOffline(t *testing.T) {
 	log := logRequests(t)
 	t.Cleanup(func() { checkNotRateLimited(t, log) })
 	resource.UnitTest(t, parallelTestCase(controlspec.All))
+}
+
+// TestTenantStub_throttlesAnUnpacedBurst: the offline tests show the client's
+// pace keeps the provider inside the API's usage plan only if the stub would
+// refuse requests over it. A hundred requests sent ten at a time with no pace
+// go over it, however slowly this machine runs them, unless they take eight
+// seconds.
+func TestTenantStub_throttlesAnUnpacedBurst(t *testing.T) {
+	stub := newTenantStub()
+	stub.apiKey = "offline-test-key"
+	srv := httptest.NewServer(stub.handler())
+	t.Cleanup(srv.Close)
+
+	var next, refused atomic.Int32
+	var wg sync.WaitGroup
+	for range 10 {
+		wg.Go(func() {
+			for next.Add(1) <= 100 {
+				req, err := http.NewRequestWithContext(t.Context(), http.MethodGet,
+					srv.URL+controlspec.All[0].Path(), nil)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				req.Header.Set("x-api-key", stub.apiKey)
+				resp, err := srv.Client().Do(req)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				_ = resp.Body.Close()
+				if resp.StatusCode == http.StatusTooManyRequests {
+					refused.Add(1)
+				}
+			}
+		})
+	}
+	wg.Wait()
+
+	if refused.Load() == 0 {
+		t.Fatal("the stub served all 100 requests")
+	}
+	if got := len(stub.throttledRequests()); got != int(refused.Load()) {
+		t.Errorf("the stub recorded %d throttled requests, but answered %d with 429", got, refused.Load())
+	}
 }
 
 // TestControlResource_changedOutsideTerraform is

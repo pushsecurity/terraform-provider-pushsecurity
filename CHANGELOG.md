@@ -4,6 +4,20 @@ Every release is a beta until the provider is generally available, and a beta
 may change resources, attributes and behaviour without a deprecation period.
 Each entry says what such a change means for an existing configuration.
 
+## 0.1.0-beta.4 (2026-12-09)
+
+### Fixes
+
+- The provider paces its requests to stay inside the API's rate limit, which
+  allows each API key ten requests a second. A run sends up to five requests
+  at once, then five a second, shared by every resource in it. Until now a
+  configuration covering the whole tenant could go over the limit in bursts;
+  the requests the API turned away were retried, so the apply still went
+  through, but a larger configuration could run out of retries. A run that
+  sends more than five requests now takes at least a fifth of a second for
+  each one after the fifth, so refreshing 200 resources takes about 40
+  seconds. Nothing else changes for existing configurations.
+
 ## 0.1.0-beta.3 (2026-12-08)
 
 ### Resources
